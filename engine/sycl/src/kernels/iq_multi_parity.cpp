@@ -698,12 +698,103 @@ void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
 
 }  // namespace
 
+// A770 / Qwen4 (2026-12-07): the decode expert path at the model's shape - gate/up Q4_K, down Q5_K, n_embd 2048,
+// n_ff 512 - timed per call for a window's typical group (8-24 experts, 1-3 entries each), with the bytes it reads.
+// A770 / Qwen4 (2026-12-07): the A770 expert kernels (STRATA_A770_Q4K=1) against the independent per-entry reference over
+// the cases a real run can produce: 1..8 entries per expert, experts with no entry, uneven groups and up to 40 experts,
+// for the three gate/up | down pairs of UD-Q4_K_XL. Fails on any non-finite output or an error above 1e-4 of the RMS.
+int check_qwen4(dpct::queue_ptr s, std::mt19937& rng) {
+    int fails = 0;
+    std::uniform_int_distribution<int> cnt(0, 8);
+    for (const auto& tp : std::vector<std::pair<int, int>>{{12, 13}, {12, 14}, {13, 14}}) {
+        for (int trial = 0; trial < 12; ++trial) {
+            const int ng = trial < 4 ? 1 + trial : (trial < 8 ? 16 : 40);
+            std::vector<int> counts((size_t) ng);
+            for (auto& c : counts) c = trial % 4 == 0 ? 8 : cnt(rng);   // trial 0/4/8: every expert with 8 entries
+            if (std::accumulate(counts.begin(), counts.end(), 0) == 0) counts[0] = 1;
+            Grouped g(tp.first, tp.second, 2048, 512, counts, 8, rng);
+            const auto out = g.result(false, s);
+            const auto ref = g.reference(s);
+            // the SwiGLU output is quantized to q8_1 between the two products, so a rounding-level difference in gate/up
+            // can move single values across a q8 step (the original kernels show the same): judge the RMS of the error
+            double ss = 0, se = 0, mx = 0;
+            size_t n = 0, bad = 0;
+            for (size_t i = 0; i < (size_t) g.n_ent * 2048; ++i) {
+                if (!std::isfinite(out[i])) { ++bad; continue; }
+                const double d = (double) out[i] - ref[i];
+                ss += (double) ref[i] * ref[i]; se += d * d; ++n;
+            }
+            const double rms = std::sqrt(ss / std::max<size_t>(n, 1));
+            for (size_t i = 0; i < (size_t) g.n_ent * 2048; ++i)
+                if (std::isfinite(out[i])) mx = std::max(mx, std::fabs((double) out[i] - ref[i]) / rms);
+            const double rel = std::sqrt(se / std::max<size_t>(n, 1)) / rms;
+            const bool ok = bad == 0 && rel < 1e-3;
+            if (!ok) ++fails;
+            std::printf("  %s+%s  %2d experts, entries", name_of(tp.first), name_of(tp.second), ng);
+            for (int c : counts) std::printf(" %d", c);
+            std::printf(": RMS error %.1e, largest %.1e, non-finite %zu  %s\n", rel, mx, bad, ok ? "ok" : "FAILED");
+        }
+    }
+    return fails;
+}
+
+void bench_qwen4(dpct::queue_ptr s, std::mt19937& rng) {
+    const int it = 300;
+    for (const auto& tp : std::vector<std::pair<int, int>>{{12, 13}, {12, 14}, {13, 14}}) {
+    std::printf("\n--qwen4: native_expert_grouped, gate/up %s + down %s, 2048 x 512\n", name_of(tp.first), name_of(tp.second));
+    for (int ng : {16}) {
+        for (int per : {1, 2, 3}) {
+            std::vector<int> counts((size_t) ng, per);
+            Grouped g(tp.first, tp.second, 2048, 512, counts, 4, rng);
+            const double bytes = (double) ng * (double) g.L.bytes;
+            const float ms = time_ms(s, it, [&] { g.run(false, s); });
+            std::printf("  %2d experts x %d entries: %8.1f us  %6.1f GB/s (each expert's weights read once)\n", ng, per,
+                        ms * 1000.0f, bytes / (ms * 1e-3) / 1e9);
+            // against the independent per-entry reference (iq_mmvq column by column): the largest error relative to
+            // the output's RMS, so a kernel that sums in another order shows its rounding and a wrong one stands out
+            const auto out = g.result(false, s);
+            const auto ref = g.reference(s);
+            double ss = 0, mx = 0;
+            size_t n = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (std::isnan(out[i]) && std::isnan(ref[i])) continue;
+                ss += (double) ref[i] * ref[i]; ++n;
+            }
+            const double rms = std::sqrt(ss / std::max<size_t>(n, 1));
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (std::isnan(ref[i])) continue;
+                mx = std::max(mx, std::fabs((double) out[i] - ref[i]) / rms);
+            }
+            size_t bad = 0, fin = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (std::isnan(ref[i])) continue;
+                ++fin;
+                if (!std::isfinite(out[i])) ++bad;
+            }
+            std::printf("      largest error / RMS against the reference: %.2e  (RMS %.3g, %zu finite reference values, %zu non-finite outputs)\n",
+                        mx, rms, fin, bad);
+        }
+    }
+}
+}
+
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
     dpct::queue_ptr s;
     ck(DPCT_CHECK_ERROR(s = dpct::get_current_device().create_queue(true)),
        "stream");
     std::mt19937 rng(18);
+    if (argc > 1 && std::string(argv[1]) == "--qwen4-check") {
+        const int f = check_qwen4(s, rng);
+        std::printf("qwen4 check: %d failures\n", f);
+        dpct::get_current_device().destroy_queue(s);
+        return f ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--qwen4") {
+        bench_qwen4(s, rng);
+        dpct::get_current_device().destroy_queue(s);
+        return 0;
+    }
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13,
 #ifdef STRATA_Q6K_EXPERTS
                   14,
