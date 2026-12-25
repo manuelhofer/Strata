@@ -63,6 +63,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -661,10 +662,18 @@ Verifier::~Verifier() {
             if (e) delete (e);
         for (auto& e : exec_nr_)
             if (e) delete (e);
+        for (auto& e : tree_exec_)
+            if (e) delete (e);
+        for (auto& e : tree_exec_nr_)
+            if (e) delete (e);
         for (auto& v : seg_)
             for (auto* e : v)
                 if (e) delete e;
+        for (auto& v : tree_seg_)
+            for (auto* e : v)
+                if (e) delete e;
         if (commit_exec_) delete (commit_exec_);
+        if (commit_tree_exec_) delete (commit_tree_exec_);
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
         routing_audits.erase(this);
 #endif
@@ -713,7 +722,7 @@ Verifier::~Verifier() {
         if (tap_dev_) sycl::free(tap_dev_, dpct::get_in_order_queue());
         if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
         void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                         h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_};
+                         h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_, h_tree_parent_, h_tree_anc_, h_tree_commit_};
         for (void* h : hosts)
             if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
     } catch (const std::exception& e) {
@@ -1060,7 +1069,10 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
+              mapped(2 * (size_t) kTreeCap * 4 + 64, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
+              mapped((size_t) kTreeCap * 4 + 64, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
+              mapped((2 + (size_t) kTreeCap) * 4 + 64, (void**) &h_tree_commit_, (void**) &m_tree_commit_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // DFlash2 taps (set_taps): off, and nothing is allocated or recorded, otherwise
     if (!tap_req_.empty() && lb_ == 0 && le_ == g.n_layers) {
@@ -1163,6 +1175,10 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
+        d_tree_parent_ = b.take<int32_t>(2 * kTreeCap);
+        d_tree_anc_ = b.take<uint32_t>(kTreeCap);
+        d_tree_commit_ = b.take<int32_t>(2 + kTreeCap);
+        step_tree_attn_ = b.take<int32_t>(T * strata::kernels::kStepCount);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
     };
     Bump count;
@@ -1440,8 +1456,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
-    const bool self_commit = T == 1 && !batch_rec_ && !g_qfuse() && one_token_self_commit() &&
+    const int G = (split_ && T >= 2 && !batch_rec_ && !tree_rec_) ? 2 : 1;   // a batch or tree window is one group
+    const bool self_commit = T == 1 && !batch_rec_ && !tree_rec_ && !g_qfuse() && one_token_self_commit() &&
                               !self_commit_off_;   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // SYCL port, STRATA_VERIFY_EAGER=1: the window runs on the queue instead of as a graph, and each stage stamp is
@@ -1462,7 +1478,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const bool merge_down_env = qwen4_shared_packed_;
     Qwen4SharedDown merged_down[2]{};
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
-    if (!batch_rec_) groups_[T] = G;
+    if (!batch_rec_ && !tree_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
@@ -1477,6 +1493,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+    if (tree_rec_) {
+        copy_i32_from_mapped(d_tree_parent_, m_tree_parent_, 2 * kTreeCap, cs);
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_anc_),
+                             reinterpret_cast<const int32_t*>(m_tree_anc_), kTreeCap, cs);
+    }
     if (batch_rec_ && b70_indirect_batch_) {
         copy_i32_from_mapped(d_brow_, m_brow_, T, cs);
         copy_i32_from_mapped(d_gslot_, m_gslot_, T, cs);
@@ -1577,7 +1598,31 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     return false;
                 }
                 pending = false;
+            } else if (tree_rec_ && ss.ple.w.value_bf16 != nullptr &&
+                       (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr)) {
+                try {
+                    if (ss.ple.w.key_bf16 != nullptr) {
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
+                                                  xn_ + (size_t) tb * NG_HC_DIM, NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                    } else {
+                        native_quantize_q8_1(ple_ + (size_t) tb * N, xq_, (int) N, n, cs);
+                        native_mmvq(ss.ple.w.key_native_type, ss.ple.w.key_native_data, xq_,
+                                    xn_ + (size_t) tb * NG_HC_DIM, (int) N, NG_HC_DIM, n, cs);
+                    }
+                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
+                                              z_ + (size_t) tb * N, N, N, N, n, cs);
+                    if (pending) gr_write_multi(Rt(tb), bo_ + (size_t) tb * N, inj2_ + (size_t) tb * HC, gs, Rt(tb), n, cs);
+                    native_ple_postops_tree_snap(xn_ + (size_t) tb * NG_HC_DIM, Rt(tb), z_ + (size_t) tb * N,
+                                                 ss.ple.hist, ss.ple.w, parts_ + (size_t) tb * K * N,
+                                                 hit_out_ + (size_t) tb * K * N, lo_ + (size_t) tb * g.hc_lr,
+                                                 n, d_tree_parent_, hist_snap_ + (size_t) tb * HS, cs);
+                } catch (const std::exception& e) {
+                    err = std::string("verify PLE tree: ") + e.what();
+                    return false;
+                }
+                pending = false;
             } else {
+            if (tree_rec_) { err = "verify: a tree window needs BF16 or native PLE keys (STRATA_A770_TREE=0 for this model)"; return false; }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
                 const char* e = std::getenv("STRATA_PLE_BATCH");
@@ -1647,7 +1692,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
         }
         const bool qwen4_hc_quantize = qwen4_bmg::hc();
-        const bool fused_hc_quantize = qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device());
+        static const bool a770_gr_q8 = [] {
+            const char* v = std::getenv("STRATA_A770_GR_Q8");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool fused_hc_quantize = a770_gr_q8 || (qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device()));
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::workload_trace::Scope gr_trace("decode.gr_read", cs, n, HC * N, g.hc_lr, HC, N, half);
             FusedGrArgs fa[kFusedGrWideT];
@@ -1765,6 +1814,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
+                } else if (tree_rec_) {
+                    gdn_conv_l2_tree(conv, qkv + (size_t) tb * C, (const float*) wc->data,
+                                     hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS, n, d_tree_parent_, cs);
                 } else {
                     // A one-token window advances its convolution history and state.
                     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
@@ -1824,7 +1876,18 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                             (int) HK, (int) HV, t - first, nullptr, cs, 0);
                     }
                 } else {
-                    const bool qwen4_gdn_q8 = qwen4_bmg::dense_gdn() && !g_qfuse();
+                    static const bool a770_gdn_q8 = [] {
+                        const char* v = std::getenv("STRATA_A770_GDN_Q8");
+                        return v && v[0] == '1';
+                    }();
+                    const bool qwen4_gdn_q8 = (qwen4_bmg::dense_gdn() || a770_gdn_q8) && !g_qfuse();
+                    if (tree_rec_) {
+                        const bool fuse_q8 = qwen4_gdn_q8 || g_qfuse();
+                        gdn_tree_wy_norm(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                         (int) HK, (int) HV, te, d_tree_parent_, d_tree_anc_, cs,
+                                         fuse_q8 ? (void*) xq_ : nullptr, d_tree_parent_ + kTreeCap);
+                        quantized_gdn_output = fuse_q8;
+                    } else {
                     if (qwen4_gdn_q8 && !self_commit && tb == 0)
                         quantized_gdn_output = gdn_try_qwen4_readonly_norm(
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -1833,6 +1896,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                             (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
                                             g_qfuse() ? (void*) xq_ : nullptr);
+                    }
                 }
                 stamp(l, 6, grp);
                 if (!quantized_gdn_output && !g_qfuse())
@@ -1954,7 +2018,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
-                if (batch_rec_ && b70_indirect_batch_ && !g_no_batch_kv) {
+                if (tree_rec_) {
+                    // Tree mode leaves st.idx_tail / st.idx_pooled untouched; intra-window blocks are scored via
+                    // native_qsa_tree_intra_block_scores and committed later in commit_tree16.
+                } else if (batch_rec_ && b70_indirect_batch_ && !g_no_batch_kv) {
                     const SyclBatchMeta meta{d_brow_, d_gslot_, d_gfirst_, d_gntok_, d_ngrp_};
                     qsa_indexer_append_batch_indirect(slot_qsa_d_, (int) slots_.size(), (int) qi, (int) nQall,
                                                       meta, n, idx_raw + tb * ID, step_ + tb * kStepCount, kStepCount,
@@ -2114,6 +2181,26 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                               cap_, s, attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                               attn_ + t * NH * HD, 1, cs);
                     }
+                } else if (tree_rec_) {
+                    auto* query = qidx_ + tb * IQ * ID;
+                    auto* st_sel = step_tree_attn_ + tb * kStepCount;
+                    auto* scores = scores_ + size_t(tb) * max_blocks_;
+                    auto* ids = sel_ + size_t(tb) * cap_;
+                    qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, cs);
+                    qsa_block_scores(st.idx_pooled, st.idx_dead, query, st_sel, n, max_blocks_, s, scores, cs);
+                    native_qsa_tree_intra_block_scores(st.idx_tail, idx_raw + tb * ID, (const float*) wikn->data,
+                                                       EPS, query, step_ + tb * kStepCount, st_sel,
+                                                       d_tree_anc_, n, max_blocks_, s, rope_scaling(), scores, cs);
+                    qsa_block_topk(scores, st_sel, n, max_blocks_, cap_, s, ids, cs);
+                    qsa_tree_remap_sel_ids(ids, step_ + tb * kStepCount, st_sel, d_tree_anc_, n, cap_, cs);
+                    stamp(l, 11, grp);
+                    qsa_kv_resolve(st, *g_, ids, st_sel, n, cap_, cs);
+                    stamp(l, 12, grp);
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    auto* scratch = attn_scratch_ + size_t(tb) * attn_scratch_floats_;
+                    auto* q = qcur_ + tb * NH * HD;
+                    auto* output = attn_ + tb * NH * HD;
+                    qsa_decode_attn_batch(q, pools, ids, st_sel, cap_, s, scratch, output, n, cs);
                 } else {
                     auto* query = qidx_ + tb * IQ * ID;
                     auto* steps = step_ + tb * kStepCount;
@@ -2147,9 +2234,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                const bool gate_q8 = qwen4_bmg::qsa();
+                static const bool a770_qsa_q8 = [] {
+                    const char* v = std::getenv("STRATA_A770_QSA_Q8");
+                    return v && v[0] == '1';
+                }();
+                const bool gate_q8 = qwen4_bmg::qsa() || a770_qsa_q8;
                 if (gate_q8 && (qb || native_qsa_enabled()) && (NH * HD) % 32 == 0 &&
-                    qwen4_bmg::verify(cs->get_device())) {
+                    (qwen4_bmg::verify(cs->get_device()) ||
+                     (a770_qsa_q8 && strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist))) {
                     static const bool note = [] {
                         if (env_on("STRATA_TRACE")) std::fprintf(stderr, "strata trace: Qwen4 gated QSA output to Q8_1\n");
                         return true;
@@ -2317,12 +2409,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
                                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
-            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+            qdedup = (qdedup_on || q8_ffn) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
 #ifdef STRATA_Q4S_BMG_AOT
             if (is_q4s && q8_ffn && !sh_fork) qdedup = true; // shared expert only; Q4S uses the rotated FP32 rows below
 #endif
 #else
-            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            qdedup = (qdedup_on || q8_ffn) && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
@@ -2416,7 +2508,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     // ---------------------------------------------------------------- post(l, group): experts, combine
     static const bool fuse_head_gr_env = [] {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
-        return e && e[0] == '1';
+        const char* q8 = std::getenv("STRATA_HC_Q8");   // the Q8_0 mixer does not write back the last layer: never both
+        return e && e[0] == '1' && !(q8 && q8[0] == '1');
     }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
@@ -2515,11 +2608,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             stamp(l, 20, grp);
         } else {
+            static const bool a770_stepped_lean = [] {
+                const char* v = std::getenv("STRATA_A770_STEPPED_LEAN");
+                return v && v[0] == '1';
+            }();
+            const bool stepped_lean = a770_stepped_lean && g_stepped && !device_plan_ && !batch_rec_ && !ep_on() && !verify_eager_on();
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!lean) copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);   // the pool published this group's GPU plan
+                if (!stepped_lean) wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);   // stepped_lean: host set flag A before segment submit
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
             }
             stamp(l, 19, grp);
@@ -2527,25 +2625,27 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             stamp(l, 20, grp);
             // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
             if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
-            if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
-            else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
-            if (!lean && sink_.pcie_mode == 2) {                 // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (!stepped_lean) {
+                if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
+                else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
+                if (!lean && sink_.pcie_mode == 2) {                 // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+                }
+                stamp(l, 21, grp);
+                // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
+                // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
+                if (!lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);   // (lean: the device plan leaves it empty)
+                stamp(l, 22, grp);
             }
-            stamp(l, 21, grp);
-            // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            if (!lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);   // (lean: the device plan leaves it empty)
-            stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 if (!lean) wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
-                wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);   // the CPU's share is in the mapped rows
+                if (!stepped_lean) wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);   // stepped_lean: host set flag M before segment submit
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
@@ -2635,6 +2735,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
         bool b60_head_q8=false;
+        static const bool a770_head_gr_q8 = [] {
+            const char* v = std::getenv("STRATA_A770_GR_Q8");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool want_head_q8 = (b60_gr_q8_requested() && T == 1) || (a770_head_gr_q8 && T <= kFusedGrMaxT);
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         if (mix_q8) {
             FusedGrArgs fa[kFusedGrWideT];
@@ -2645,7 +2750,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
+                a.mixed = head_mixed_ + t * N; if (want_head_q8) a.q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -2663,7 +2768,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.lo = lo_ + t * g.hc_lr;
                 a.rs = rs_ + t * HC;
                 a.inject_out = head_inj_;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
+                a.mixed = head_mixed_ + t * N; if (want_head_q8) a.q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
@@ -2678,7 +2783,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 fa[t].R = Rt(t); fa[t].R_out = Rt(t); fa[t].apply = false;
                 fa[t].w_norm = (const float*) hn->data; fa[t].w_down = (const uint16_t*) hd->data;
                 fa[t].w_up = (const uint16_t*) hu->data; fa[t].eps = EPS;
-                fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N; if (want_head_q8) fa[t].q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -2820,7 +2925,13 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture_segments(int T, std::string& err) try {
-    if (!seg_[T].empty()) return true;
+    const bool is_tree = has_active_tree();
+    auto& segs = is_tree ? tree_seg_[T] : seg_[T];
+    auto& sat = is_tree ? tree_seg_at_[T] : seg_at_[T];
+    auto& skind = is_tree ? tree_seg_kind_[T] : seg_kind_[T];
+    if (!segs.empty()) return true;
+    struct TreeRecGuard { bool& f; bool old; ~TreeRecGuard() { f = old; } } trg{tree_rec_, tree_rec_};
+    tree_rec_ = is_tree;
     // every segment's payload is read after the segment drained: its publishes store plainly (elementwise.dp.cpp)
     struct PlainPayload {
         PlainPayload() { strata::kernels::doorbell_plain_payload(!window_host_uncached()); }
@@ -2831,14 +2942,14 @@ bool Verifier::capture_segments(int T, std::string& err) try {
         dpct::experimental::command_graph_ptr gph = nullptr;
         dpct::experimental::end_recording(cs_, &gph);
         if (gph == nullptr) { err = "verify: segment capture produced no graph"; return false; }
-        seg_[T].push_back(new sx::command_graph<sx::graph_state::executable>(gph->finalize()));
+        segs.push_back(new sx::command_graph<sx::graph_state::executable>(gph->finalize()));
         delete gph;
         return true;
     };
     auto boundary = [&](int64_t l, int grp, char kind) -> bool {
         if (!close_segment()) return false;
-        seg_at_[T].push_back({l, grp});
-        seg_kind_[T].push_back(kind);
+        sat.push_back({l, grp});
+        skind.push_back(kind);
         dpct::experimental::begin_recording(cs_);
         return true;
     };
@@ -2852,13 +2963,14 @@ bool Verifier::capture_segments(int T, std::string& err) try {
     step_hook2_ = nullptr;
     const bool closed = close_segment();
     if (!ok || !closed) {
-        for (auto* e : seg_[T]) delete e;
-        seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
+        for (auto* e : segs) delete e;
+        segs.clear(); sat.clear(); skind.clear();
         if (err.empty()) err = "verify: segment capture: " + rerr;
         return false;
     }
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr)
-        std::fprintf(stderr, "strata verify: the %d-token window as %zu graph segments\n", T, seg_[T].size());
+        std::fprintf(stderr, "strata verify: the %d-token %s window as %zu graph segments\n",
+                     T, is_tree ? "tree" : "linear", segs.size());
     return true;
 }
 catch (sycl::exception const& exc) {
@@ -2979,8 +3091,9 @@ bool Verifier::capture(int T, std::string &err) try {
     // stepped mode: the doorbell window as segments; the all-resident (zero-doorbell) graph has no serves and is
     // captured whole below, its one host flag raised before launch (run)
     if (g_stepped && !ar_on() && !verify_eager_on()) return capture_segments(T, err);
+    const bool is_tree = has_active_tree();
     dpct::experimental::command_graph_exec_ptr &exec_t =
-        ar_off_ ? exec_nr_[T] : exec_[T];
+        is_tree ? (ar_off_ ? tree_exec_nr_[T] : tree_exec_[T]) : (ar_off_ ? exec_nr_[T] : exec_[T]);
     if (exec_t != nullptr) return true;
     if (verify_eager_on()) return true;   // SYCL port: no graph, run() replays the body
     if (ep_on() && ar_off_) {
@@ -2996,6 +3109,8 @@ bool Verifier::capture(int T, std::string &err) try {
         err = "verify: expert parallel: begin capture on the peer failed";
         return false;
     }
+    struct TreeRecGuard { bool& f; bool old; ~TreeRecGuard() { f = old; } } trg{tree_rec_, tree_rec_};
+    tree_rec_ = is_tree;
     std::string rerr;
     const bool ok = record_window(T, cs_, rerr);
     dpct::experimental::command_graph_ptr graph = nullptr;
@@ -3121,9 +3236,14 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
             const char* value = std::getenv("STRATA_SYCL_GDN_STATE_COMMIT");
             return value && value[0] == '1';
         }();
+        static const bool a770_batch_commit = [] {
+            const char* v = std::getenv("STRATA_A770_BATCH_COMMIT");
+            return v && v[0] == '1';
+        }();
         bool gdn_batched = false;
-        if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
-            qwen4_bmg::verify(cs_->get_device())) {
+        if (batch_commit && !state_only && g.ssm_d_conv == 4 &&
+            ((qwen4_bmg::dense_gdn() && qwen4_bmg::verify(cs_->get_device())) ||
+             (a770_batch_commit && strata::intel_gpu_gen(cs_->get_device()) == strata::IntelGpuGen::Alchemist))) {
             int n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l) {
                 if (!is_qsa_layer(g, l)) {
@@ -3265,13 +3385,33 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
-    for (int t = 0; t < T; ++t) {
-        h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t pos_t = (int32_t) (pos0 + t);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+    if (active_tree16_ != nullptr) {
+        strata::spec::pack_tree16_dfs_ops(active_tree16_->parent, T, h_tree_parent_ + kTreeCap);
+        for (int t = 0; t < T; ++t) {
+            h_tok_[t] = tokens[t];
+            h_tree_parent_[t] = active_tree16_->parent[t];
+            h_tree_anc_[t] = active_tree16_->anc_mask[t];
+            int32_t* const st = h_step_ + t * kStepCount;
+            st[kStepPos] = (int32_t) (pos0 + t);
+            st[kStepNKv] = (int32_t) pos0;
+            st[kStepNBid] = (int32_t) (pos0 / s.idx_block);
+            const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
+                                                 cap_ - (int64_t) (active_tree16_->depth[t] + 1));
+            st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
+            const int32_t pos_t = (int32_t) (pos0 + active_tree16_->depth[t]);
+            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
+            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
+            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+        }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            h_tok_[t] = tokens[t];
+            qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
+            const int32_t pos_t = (int32_t) (pos0 + t);
+            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
+            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
+            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+        }
     }
     *(volatile uint32_t*) h_seq_ = 0;
     for (int _i = 1; _i <= 8; ++_i) ((volatile uint32_t*) h_seq_)[_i] = 0;   /* + the payload tags/checksums */
@@ -3358,7 +3498,8 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    const bool is_tree = has_active_tree();
+    if (!capture(T, err) || !(is_tree ? capture_commit_tree(err) : capture_commit(err))) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!staged_) stage_inputs(T, tokens, pos0);
@@ -3366,12 +3507,33 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+        if (is_tree) {
+            const int32_t* tpar = active_tree16_->parent;
+            for (int t = 0; t < T; ++t) {
+                const int p1 = tpar[t];
+                const int p2 = (p1 >= 0) ? tpar[p1] : -1;
+                int32_t prev[2];
+                if (p1 < 0) {
+                    prev[0] = ss.ple_prev[0];
+                    prev[1] = ss.ple_prev[1];
+                } else if (p2 < 0) {
+                    prev[0] = ss.ple_prev[1];
+                    prev[1] = tokens[p1];
+                } else {
+                    prev[0] = tokens[p2];
+                    prev[1] = tokens[p1];
+                }
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            }
+        } else {
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            for (int t = 0; t < T; ++t) {
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            }
         }
     }
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
@@ -3440,7 +3602,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // STRATA_VERIFY_STEPPED (Arc A-series): the doorbell window runs as segments with the CPU experts served at the
     // queue boundaries between them (no mid-kernel host signalling); the all-resident graph gets its one flag (the PLE
     // rows are in place) before launch.
-    const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
+    auto& run_seg = is_tree ? tree_seg_[T] : seg_[T];
+    auto& run_seg_at = is_tree ? tree_seg_at_[T] : seg_at_[T];
+    auto& run_seg_kind = is_tree ? tree_seg_kind_[T] : seg_kind_[T];
+    const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !run_seg.empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
     static const bool nh_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
     if (stepped_ar || (nh_pre && device_plan_ && !stepped_run && !ar_on())) {
@@ -3475,17 +3640,40 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     dpct::err0 le = 0;
     if (stepped_run) {
         if (remote_opt_) { err = "verify: STRATA_VERIFY_STEPPED does not serve --remote-expert-opt"; return false; }
-        const int Gs = groups_[T] > 0 ? groups_[T] : 1;
+        const int Gs = is_tree ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         double st_wait = 0, st_pool = 0;
-        std::vector<char> submitted(seg_[T].size(), 0);
+        std::vector<char> submitted(run_seg.size(), 0);
+        static const int a770_step_spin = [] {
+            const char* e = std::getenv("STRATA_A770_STEP_SPIN");
+            return e ? std::atoi(e) : 0;
+        }();
+        sycl::event last_seg_ev;
+        bool has_last_ev = false;
+        // STRATA_A770_STEP_SPIN=1: poll the segment's event for up to about a second, then the queue's own wait (which also
+        // reports device errors); 0: the queue's wait at once
+        auto spin_last = [&] {
+            if (a770_step_spin < 1 || !has_last_ev) return;
+            const Clock::time_point t0 = Clock::now();
+            for (uint32_t i = 1; last_seg_ev.get_info<sycl::info::event::command_execution_status>() !=
+                                 sycl::info::event_command_status::complete; ++i) {
+#if defined(__x86_64__)
+                _mm_pause();
+#endif
+                if ((i & 1023u) == 0 && std::chrono::duration<double>(Clock::now() - t0).count() > 1.0) return;
+            }
+        };
+        auto wait_seg_done = [&](uint32_t) {
+            spin_last();
+            cs_->wait();
+        };
         // one serve: segment i drained (the ring's payload is in mapped memory); run the pool - on a helper thread
         // when `nxt` is a split segment, which is submitted as soon as the pool publishes its plan (flag A) - then
         // raise flags B and M before the following segment is submitted
         auto serve = [&](int64_t l, int grp, size_t nxt) -> bool {
-            const Clock::time_point a = Clock::now();
-            cs_->wait();
-            const Clock::time_point b = Clock::now();
             const uint32_t want = (uint32_t) ((l - lb_) * Gs + grp + 1);
+            const Clock::time_point a = Clock::now();
+            wait_seg_done(want);
+            const Clock::time_point b = Clock::now();
             if (*(volatile uint32_t*) h_seq_ < want) {
                 err = "verify (stepped): layer " + std::to_string(l) + " did not ring after its queue drained (seq " +
                       std::to_string(*(volatile uint32_t*) h_seq_) + ", want " + std::to_string(want) + ")";
@@ -3506,13 +3694,14 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 *(volatile uint32_t*) h_flagA_ = want;
             };
             // segment nxt ends at a split point: it is the plan copy + VRAM groups, whose only host wait is flag A
-            const bool split = nxt < seg_kind_[T].size() && seg_kind_[T][nxt] == 0;
+            const bool split = nxt < run_seg_kind.size() && run_seg_kind[nxt] == 0;
             static const bool pipe = [] { const char* e = std::getenv("STRATA_VERIFY_PIPE"); return !(e && e[0] == '0'); }();
             if (pipe && split) {
                 try {
                     bool seg_submitted = false;
                     std::function<void()> on_pub = [&]() {
-                        cs_->ext_oneapi_graph(*seg_[T][nxt]);   // flag A is up: GPU starts VRAM hits while CPU pool runs misses
+                        last_seg_ev = cs_->ext_oneapi_graph(*run_seg[nxt]);   // flag A is up: GPU starts VRAM hits while CPU pool runs misses
+                        has_last_ev = true;
                         submitted[nxt] = 1;
                         seg_submitted = true;
                     };
@@ -3527,7 +3716,8 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                     if (!seg_submitted) {
                         std::atomic_thread_fence(std::memory_order_seq_cst);
                         if (*(volatile uint32_t*) h_flagA_ != want) empty_plan();
-                        cs_->ext_oneapi_graph(*seg_[T][nxt]);
+                        last_seg_ev = cs_->ext_oneapi_graph(*run_seg[nxt]);
+                        has_last_ev = true;
                         submitted[nxt] = 1;
                     }
                 } catch (const std::exception& e) { err = std::string("verify: pipelined serve: ") + e.what(); return false; }
@@ -3536,7 +3726,17 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (*(volatile uint32_t*) h_flagA_ != want) empty_plan();
             }
-            if (sink_.counts[2] != 0) copy_->wait();   // fetch_dma's copies and its flag-B host task
+            if (sink_.counts[2] != 0) {
+                static const bool a770_stepped_lean = [] {
+                    const char* v = std::getenv("STRATA_A770_STEPPED_LEAN");
+                    return v && v[0] == '1';
+                }();
+                if (a770_stepped_lean && !device_plan_) {
+                    err = "verify: STRATA_A770_STEPPED_LEAN requires --pcie-frac 0 (got PCIe experts)";
+                    return false;
+                }
+                copy_->wait();   // fetch_dma's copies and its flag-B host task
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             raise_flag(h_flagB_, want);
             if (want == 1 && do_ple) {   // layer 1's pre copies h_ple_ after layer 0's wait on the M flag
@@ -3553,14 +3753,18 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             return true;
         };
         try {
-            for (size_t i = 0; i < seg_[T].size() && le == 0; ++i) {
-                const bool has_entry = i < seg_at_[T].size();
-                if (!submitted[i]) cs_->ext_oneapi_graph(*seg_[T][i]);   // (a split segment: its serve submitted it)
-                if (has_entry && seg_kind_[T][i] == 1 && !serve(seg_at_[T][i].first, seg_at_[T][i].second, i + 1)) {
+            for (size_t i = 0; i < run_seg.size() && le == 0; ++i) {
+                const bool has_entry = i < run_seg_at.size();
+                if (!submitted[i]) {
+                    last_seg_ev = cs_->ext_oneapi_graph(*run_seg[i]);   // (a split segment: its serve submitted it)
+                    has_last_ev = true;
+                }
+                if (has_entry && run_seg_kind[i] == 1 && !serve(run_seg_at[i].first, run_seg_at[i].second, i + 1)) {
                     if (err.empty()) err = "verify: stepped serve failed";
                     le = 1;
                 }
             }
+            if (le == 0) spin_last();
         } catch (const std::exception& e) { err = std::string("verify (stepped): ") + e.what(); le = 1; }
         ms_wait += st_wait;
         ms_pool += st_pool;
@@ -3568,9 +3772,15 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     } else {
         // expert parallelism: the peer's graph first - its first wait is for this card's layer 0
         if (ep_on() && !verify_eager_on()) ep_q_->ext_oneapi_graph(*ep_exec_[T]);
-        le = verify_eager_on()
-                 ? (record_window(T, cs_, err) ? 0 : 1)   // SYCL port: eager replay of the window body
-                 : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(ar_off_ ? exec_nr_[T] : exec_[T])));
+        if (verify_eager_on()) {
+            struct TreeRecGuard { bool& f; bool old; ~TreeRecGuard() { f = old; } } trg{tree_rec_, tree_rec_};
+            tree_rec_ = is_tree;
+            le = record_window(T, cs_, err) ? 0 : 1;
+        } else {
+            auto* run_ex = is_tree ? (ar_off_ ? tree_exec_nr_[T] : tree_exec_[T])
+                                   : (ar_off_ ? exec_nr_[T] : exec_[T]);
+            le = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*run_ex));
+        }
     }
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
@@ -3593,7 +3803,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("launched\n");
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = is_tree ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // SYCL port: with every routed expert resident the GPU takes its own plan (`device_plan_`) and skips every
     // host flag, so the host has nothing to do per layer - and on this platform a kernel's writes to host-mapped
@@ -4159,6 +4369,181 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
+bool Verifier::record_commit_tree(dpct::queue_ptr cs, std::string& err) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t N = g.n_embd, C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t TS = (s.idx_block - 1) * ID;
+    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    bool ok = true;
+    try {
+        copy_i32_from_mapped(d_tree_commit_, m_tree_commit_, 2 + kTreeCap, cs);
+        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs);
+        int64_t n_gdn = 0, n_qsa = 0;
+        for (int64_t l = lb_; l < le_; ++l) (is_qsa_layer(g, l) ? n_qsa : n_gdn) += 1;
+        if (n_gdn > 0) {
+            gdn_tree_commit_layers(
+                ss.gdn_state, (int64_t) gdn_floats,
+                (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                qkv_L_, MT * C, h_L_, MT * C, gate_L_, beta_L_, MT * HV,
+                (int) C, (int) g.ssm_k_heads, (int) HV, (int) n_gdn, d_tree_commit_, cs);
+        }
+        if (n_qsa > 0) {
+            QsaTreeKvLayers kvl{};
+            QsaIndexerLayers il{};
+            int nq = 0;
+            int64_t mc = -1;
+            for (int64_t l = lb_, qi = 0; l < le_; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn || nq >= QsaTreeKvLayers::kMax || nq >= QsaIndexerLayers::kMax) {
+                    if (err.empty()) err = "verify: tree windows serve at most 16 attention layers (STRATA_A770_TREE=0 for this model)";
+                    ok = false; break;
+                }
+                const QsaState& st = ss.qsa_states[qi];
+                mc = st.max_cells;
+                kvl.k_pool[nq] = st.k_pool; kvl.v_pool[nq] = st.v_pool;
+                kvl.k_q[nq] = st.k_q; kvl.v_q[nq] = st.v_q;
+                kvl.k_scale[nq] = st.k_scale; kvl.v_scale[nq] = st.v_scale;
+                kvl.k_q4[nq] = st.k_q4; kvl.v_q4[nq] = st.v_q4;
+                kvl.page_table[nq] = st.page_table;
+                kvl.host[nq] = st.host;
+                kvl.mode[nq] = st.kv_hybrid ? 3 : (st.kv_q4 ? 2 : (st.kv_int8 ? 1 : 0));
+
+                il.gamma[nq] = (const float*) wikn->data;
+                il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
+                il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead;
+                il.pooled[nq] = st.idx_pooled; il.block_pos[nq] = st.idx_block_pos;
+                ++nq;
+                ++qi;
+            }
+            if (ok && nq > 0) {
+                qsa_tree_compact_kv_layers(kvl, nq, s, d_tree_commit_, cs);
+                qsa_tree_compact_idx_raw_layers(idx_raw_L_, MT * ID, (int) ID, nq, d_tree_commit_, cs);
+                native_qsa_indexer_append_steps_layers(idx_raw_L_, MT * ID, commit_ + 2, 1,
+                                                       (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs);
+            }
+        }
+        if (ok && ss.ple.ready() && ple_stage()) {
+            copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs);
+        }
+        if (ok && R_ != nullptr) {
+            tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("verify tree commit: ") + e.what();
+        ok = false;
+    }
+    return ok;
+}
+
+bool Verifier::capture_commit_tree(std::string& err) try {
+    if (commit_tree_exec_ != nullptr || sycl_no_graph_on()) return true;
+    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+        err = "verify: begin tree commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit_tree(cs_, err);
+    dpct::experimental::command_graph_ptr graph = nullptr;
+    const dpct::err0 ce = DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs_, &graph));
+    if (!ok) {
+        if (graph) delete (graph);
+        return false;
+    }
+    if (ce != 0 ||
+        DPCT_CHECK_ERROR(
+            commit_tree_exec_ = new sycl::ext::oneapi::experimental::command_graph<
+                sycl::ext::oneapi::experimental::graph_state::executable>(graph->finalize())) != 0) {
+        if (graph) delete (graph);
+        err = std::string("verify: tree commit capture: ") + dpct::get_error_string_dummy(ce);
+        return false;
+    }
+    delete (graph);
+    return true;
+} catch (sycl::exception const& exc) {
+    err = std::string("verify: tree commit capture: ") + exc.what();
+    return false;
+}
+
+bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                          int32_t* out, std::string& err) {
+    if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > max_t_ || T > tree.T) {
+        err = "verify: tree16 width out of range";
+        return false;
+    }
+    if (next_ != nullptr || lb_ > 0) {
+        err = "verify: run_tree16 requires single-GPU verifier";
+        return false;
+    }
+    if (tree.is_linear_prefix(T)) {
+        return run(T, tree.tok, pos0, pool, user, out, err);
+    }
+    struct Guard16 {
+        const strata::spec::TreePlan16*& slot;
+        ~Guard16() { slot = nullptr; }
+    } guard{active_tree16_};
+    active_tree16_ = &tree;
+    return run(T, tree.tok, pos0, pool, user, out, err);
+}
+
+bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) try {
+    const OnDevice on_device(device_);
+    if (n_keep < 1 || n_keep > last_t_ || n_keep > kTreeCap || path == nullptr) {
+        err = "verify: tree16 commit count out of range";
+        return false;
+    }
+    if (!capture_commit_tree(err)) return false;
+    const Clock::time_point t0 = Clock::now();
+    h_tree_commit_[0] = n_keep;
+    h_tree_commit_[1] = (int32_t) last_pos0_;
+    for (int k = 0; k < kTreeCap; ++k)
+        h_tree_commit_[2 + k] = (k < n_keep) ? path[k] : 0;
+    h_commit_[0] = n_keep;
+    h_commit_[1] = path[n_keep - 1];
+    for (int t = 0; t < max_t_; ++t)
+        h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const dpct::err0 le = sycl_no_graph_on()
+        ? (record_commit_tree(cs_, err) ? 0 : 1)
+        : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*commit_tree_exec_));
+    if (le != 0) {
+        err = std::string("verify: tree16 commit launch: ") + dpct::get_error_string_dummy(le);
+        return false;
+    }
+    // Always sync when non-linear path compacted R_ so MTP on its separate queue sees compacted R_[0..n_keep-1].
+    const bool non_linear_R = (path[n_keep - 1] != n_keep - 1);
+    if (!g_commit_async || next_ != nullptr || non_linear_R) {
+        const dpct::err0 se = DPCT_CHECK_ERROR(cs_->wait());
+        if (se != 0) {
+            err = std::string("verify: tree16 commit: ") + dpct::get_error_string_dummy(se);
+            return false;
+        }
+    } else {
+        const dpct::err0 re = DPCT_CHECK_ERROR(dpct::sync_barrier(commit_done_, cs_));
+        if (re != 0) {
+            err = std::string("verify: tree16 commit event: ") + dpct::get_error_string_dummy(re);
+            return false;
+        }
+        (void) DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
+        commit_pending_ = true;
+    }
+    if (ple_stage()) {
+        for (int k = 0; k < n_keep; ++k) {
+            ss_->ple_prev[0] = ss_->ple_prev[1];
+            ss_->ple_prev[1] = last_tokens_[path[k]];
+        }
+    }
+    ms_commit += ms_since(t0);
+    return true;
+} catch (sycl::exception const& exc) {
+    err = std::string("verify: tree16 commit: ") + exc.what();
+    return false;
+}
+
 bool Verifier::commit(int n_keep, std::string &err) try {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
@@ -4272,7 +4657,7 @@ catch (sycl::exception const &exc) {
 // does not pay for them (a 2,400-node graph takes tens of ms to finalize on this backend).
 // When built with W=64/128, cap eager solo warming at kVerifyNarrowT (8); larger solo sizes capture lazily.
 bool Verifier::warm(std::string &err) {
-    const int warm_max = std::min(max_t_, strata::kernels::kVerifyNarrowT);
+    const int warm_max = std::min(max_t_, 16);
     for (int T = 1; T <= warm_max; ++T)
         if (!capture(T, err)) return false;
     return true;
@@ -5583,7 +5968,7 @@ bool Verifier::capture_all(std::string &err) try {
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
-    const int cap_max = std::min(max_t_, strata::kernels::kVerifyNarrowT);
+    const int cap_max = std::min(max_t_, 16);
     for (int T = 1; T <= cap_max; ++T)
         if (!capture(T, err)) return false;
     if (!capture_commit(err)) return false;

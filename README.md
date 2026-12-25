@@ -1,3 +1,6 @@
+> **This branch** (`a770-qwen4-0.2.44`) is Strata v0.2.44 with changes for one Intel Arc A770 16 GB and Qwen4-35B-A3B. Personal project, not an
+> official release. Start with **[docs/ARC_A770_QWEN4.md](docs/ARC_A770_QWEN4.md)**.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

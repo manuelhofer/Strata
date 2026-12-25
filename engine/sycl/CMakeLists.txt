@@ -58,7 +58,8 @@ endif()
 
 set(STRATA_SYCL_AOT "" CACHE STRING "AOT device for the GPU code, e.g. bmg-g31 (empty: SPIR-V, JIT at run time)")
 # Maximum verify/batch window width for SYCL (AUTO -> 64 for q4_lite on BMG/universal, 8 otherwise).
-# On non-B70 GPUs, the engine clamps batch/spec windows to 8 at runtime so non-B70 behavior is byte-identical.
+# On non-B70 GPUs, the engine clamps batch/spec windows to 8 at runtime so non-B70 behavior is byte-identical
+# (STRATA_A770_SPEC_CAP=9..16, opt-in: wider windows for one request at a time).
 set(STRATA_WINDOW_MAX_T "AUTO" CACHE STRING "Maximum rows in one SYCL verify/batch window (AUTO, 8, 16, 32, 64, 128)")
 set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS AUTO 8 16 32 64 128)
 if(STRATA_WINDOW_MAX_T STREQUAL "AUTO")
@@ -384,6 +385,10 @@ list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_att
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.dp.cpp)         # port-only: STRATA_KQP_B70 0-ULP INT8 XMX ESIMD kernels
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/a770_gu_esimd.dp.cpp)         # A770 hand-written Q4_K/Q5_K gate/up rows (STRATA_A770_GU_ESIMD=1)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/a770_down_esimd.dp.cpp)       # A770 hand-written Q5_K/Q6_K down rows (STRATA_A770_DOWN_ESIMD=1)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/a770_xmx_esimd.dp.cpp)        # A770 Xe-HPG exec_size=8 XMX dpas Q8_0 & Q6_K planar LM head
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/tree_verify_kernels.dp.cpp)   # A770 Qwen4 Tree Speculation + MTP Top-4 kernels
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_esimd.dp.cpp)  # port-only: Xe2 ESIMD INT8 DPAS bitplane LM head Stage 1
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_sycl.dp.cpp)   # port-only: Xe2 bitplane LM head repack & Stage 2 exact refiner
 add_library(strata_kernels STATIC ${_kernels})
@@ -972,6 +977,12 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(gr_bench PRIVATE strata_kernels)
   add_executable(fused_gr_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/fused_gr_bench.cpp)
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels)
+  add_executable(gu_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/gu_bench.cpp)   # A770 gate/up kernel alone
+  target_link_libraries(gu_bench PRIVATE strata_kernels)
+  add_executable(down_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/down_bench.cpp)   # A770 down kernel alone
+  target_link_libraries(down_bench PRIVATE strata_kernels)
+  add_executable(grf_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/grf_bench.cpp)   # eager vs graph, 128 vs 256 GRF
+  target_link_libraries(grf_bench PRIVATE strata_kernels)
   add_executable(sycl_router_fast ${CMAKE_CURRENT_SOURCE_DIR}/probe/router_fast.cpp)
   target_link_libraries(sycl_router_fast PRIVATE strata_kernels)
   add_test(NAME sycl_router_fast COMMAND sycl_router_fast)

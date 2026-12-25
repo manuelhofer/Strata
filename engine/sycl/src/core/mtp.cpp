@@ -1,5 +1,6 @@
 #include "b60_mtp_q8_cache.hpp"
 #include "b60_weight_cache.hpp"
+#include "strata/spec/window_rule.hpp"
 #include "strata/core/on_device.hpp"
 #include "b60_layout_state.hpp"
 #include "private_mtp_demand.hpp"
@@ -47,6 +48,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #include <algorithm>
@@ -274,6 +276,7 @@ void MtpDrafter::release() {
     if (dense4_) { sycl::free(dense4_, dpct::get_in_order_queue()); dense4_ = nullptr; }
     for (auto &e : round_exec_) if (e) { delete (e); e = nullptr; }
     for (auto &e : step_exec_) if (e) { delete (e); e = nullptr; }
+    for (auto &e : step_b2_exec_) if (e) { delete (e); e = nullptr; }
     for (auto &e : round_exec_c_) if (e) { delete (e); e = nullptr; }
     for (auto &e : step_exec_c_) if (e) { delete (e); e = nullptr; }
     if (cparams_) { sycl::free(cparams_, dpct::get_in_order_queue()); cparams_ = nullptr; }
@@ -314,7 +317,8 @@ MtpDrafter::~MtpDrafter() {
     if (sh_join_) dpct::destroy_event(sh_join_);
     if (ev_chain_) dpct::destroy_event(ev_chain_);
     for (dpct::event_ptr e : ev_step_) if (e) dpct::destroy_event(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_top4_tok_, h_top4_prob_,
+                     h_b2_tok_, h_b2_prob_, h_b2_out_, h_b2_prob1_};
     for (void *h : hosts) if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
 }
 
@@ -381,20 +385,26 @@ bool MtpDrafter::make_q4_head(std::string& err) {
     // only when the head is packed - the gather at load time then copies planes as if they were rows.  The result is
     // a draft head that proposes nothing at all (measured: 0 drafts, decode 73.8 -> 35.3 tok/s) with no error, so
     // refuse instead of running wrong in silence.
-    if (head_->type() == 14 && strata::kernels::native_q6_k_is_planar(head_->weights())) {
-        err = "mtp: --mtp-q4 head needs the packed Q6_K head layout (STRATA_Q6_PLANAR=0)";
-        return false;
-    }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
-    try { dpct::get_in_order_queue().memcpy(src.data(), dhead_, src.size()).wait(); }   // SYCL port: cudaMemcpy
-    catch (sycl::exception const&) { err = "mtp: reading the draft head"; return false; }
+    if (head_->type() == 14 && strata::kernels::native_q6_k_is_planar(head_->weights())) {
+        if (!strata::kernels::native_q6_k_planar_unpack_rows(head_->weights(), (int) N, dvocab_, n_dvocab_, src.data())) {
+            err = "mtp: --mtp-q4 head failed to unpack planar Q6_K rows";
+            return false;
+        }
+    } else {
+        try { dpct::get_in_order_queue().memcpy(src.data(), dhead_, src.size()).wait(); }   // SYCL port: cudaMemcpy
+        catch (sycl::exception const&) { err = "mtp: reading the draft head"; return false; }
+    }
     std::vector<float> row((size_t) N);
     for (int64_t r = 0; r < n_dvocab_; ++r) {
         if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
         mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
     }
-    // the Q4_0 rows replace the subset in place (they are smaller)
+    // Reallocate dhead_ to exact Q4_0 size (frees about 36 MiB of VRAM for expert slots)
+    sycl::free(dhead_, dpct::get_in_order_queue());
+    dhead_ = (uint8_t*) strata::malloc_device_guarded(dst.size(), dpct::get_in_order_queue(), "MTP Q4_0 draft head");
+    if (dhead_ == nullptr) { err = "mtp: Q4_0 draft head allocation failed"; return false; }
     try { dpct::get_in_order_queue().memcpy(dhead_, dst.data(), dst.size()).wait(); }
     catch (sycl::exception const&) { err = "mtp: writing the draft head"; return false; }
     dhead_type_ = GGML_Q4_0;
@@ -784,13 +794,20 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+    const uint64_t R2 = 2 * T + 32;   // step/pos rows: T catch-up + draft 0 + chain steps + B=2 pair rows
+    const uint64_t OutCap = std::max<uint64_t>(T, 24);
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
-              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped(OutCap * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
+              mapped(OutCap * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped((size_t) kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_tok_, (void**) &m_top4_tok_) &&
+              mapped((size_t) kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_prob_, (void**) &m_top4_prob_) &&
+              mapped((size_t) (kB2MaxSteps + 1) * 4 * 4 + 64, (void**) &h_b2_tok_, (void**) &m_b2_tok_) &&
+              mapped((size_t) (kB2MaxSteps + 1) * 4 * 4 + 64, (void**) &h_b2_prob_, (void**) &m_b2_prob_) &&
+              mapped(OutCap * 4 + 64, (void**) &h_b2_out_, (void**) &m_b2_out_) &&
+              mapped(OutCap * 4 + 64, (void**) &h_b2_prob1_, (void**) &m_b2_prob1_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
@@ -807,7 +824,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+        static const bool a770_b2_alloc = [] {
+            const char* v = std::getenv("STRATA_A770_TREE_B2");
+            return v && v[0] == '1';
+        }();
+        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_ * (a770_b2_alloc ? 2u : 1u));
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
@@ -831,6 +852,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         probs_ = b.take<float>(T + 4);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
+        top4_scratch_ = b.take<uint8_t>(strata::kernels::kMtpTop4ScratchBytes);
         dummy_inj_ = b.take<float>(HC);
     };
     Bump count;
@@ -978,7 +1000,13 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
-                bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+                static const bool a770_q4_dhead_bind = [] {
+                    const char* v = std::getenv("STRATA_A770_Q4_DHEAD");
+                    return v && v[0] == '1';
+                }();
+                const uint64_t eff_row_bytes = (a770_q4_dhead_bind && g_ != nullptr)
+                    ? (uint64_t) (g_->n_embd / 32) * 18ull : head_row_bytes;
+                bytes += (uint64_t) (size / 4) * eff_row_bytes + (uint64_t) size;
                 // Price the independent padded head cache before auto sizes the expert cache.
                 if (strata::kernels::b60_single_actor_requested() && strata::kernels::b60_cache_requested(24) &&
                     size / 4 == 106299 && head_row_bytes == 1360 && !q4_head_)
@@ -1157,7 +1185,12 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             bool planar_gathered = false;
-            if (q4_ && q4_head_ && head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights())) {
+            static const bool a770_q4_dhead = [] {
+                const char* v = std::getenv("STRATA_A770_Q4_DHEAD");
+                return v && v[0] == '1';
+            }();
+            if (a770_q4_dhead) q4_head_ = true;
+            if (q4_ && q4_head_ && !a770_q4_dhead && head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights())) {
                 std::fprintf(stderr, "strata mtp: --mtp-q4 all: keeping planar Q6_K draft head on SYCL (projections use Q4_0)\n");
                 q4_head_ = false;
             }
@@ -1171,7 +1204,7 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
                     planar_gathered = true;
                 }
             }
-            if (!planar_gathered)
+            if (!planar_gathered && !(q4_head_ && head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights())))
                 strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
             dpct::get_current_device().queues_wait_and_throw();
             vram_ += (uint64_t) (n_dvocab_ * row_bytes) + raw.size();
@@ -1206,17 +1239,17 @@ catch (sycl::exception const &exc) {
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
 bool MtpDrafter::record_forward(int T, int step_row0, dpct::queue_ptr cs,
-                                std::string &err) {
+                                std::string &err, bool write_host) {
     strata::workload_trace::Scope forward_trace("decode.mtp_forward", cs, T);
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
-    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err)) return false;
+    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err, write_host)) return false;
     return !full || record_rest(step_row0, cs, err);
 }
 
 bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
-                              std::string &err) {
+                              std::string &err, bool write_host) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -1256,6 +1289,11 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         // ---- the attention hyper-connection
+        static const bool a770_mtp_gr_q8 = [] {
+            const char* v = std::getenv("STRATA_A770_GR_Q8");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool want_mtp_q8 = (b60_gr_q8_requested() && T == 1) || (a770_mtp_gr_q8 && T <= kFusedGrMaxT);
         bool b60_attn_q8=false;
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -1266,7 +1304,7 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
                 fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N; if (want_mtp_q8) fa[t].q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_attn_q8=fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -1300,22 +1338,25 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
+        // Speculative draft chain steps (write_host=false) never need PCIe host mirror writes: round0 overwrites
+        // accepted cells on the very next window, and kv_ring_restore only restores <= accepted_pos.
+        const KvHostPools* hp = write_host ? &st_.host : nullptr;
         if (!no_batch_kv && st_.kv_q4)
-            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, hp);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
-                               (int) (NKV * HD), T, s, cs, &st_.host);
+                               (int) (NKV * HD), T, s, cs, hp);
         else
             for (int t = 0; t < T; ++t) {
                 if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                      vcur_ + t * NKV * HD, s, cs, &st_.host);
+                                      vcur_ + t * NKV * HD, s, cs, hp);
                 else if (st_.kv_int8)
                     kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + t * 4,
-                                      kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st_.host);
+                                      kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, hp);
                 else
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                   vcur_ + t * NKV * HD, s, cs, &st_.host);
+                                   vcur_ + t * NKV * HD, s, cs, hp);
             }
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -1334,11 +1375,11 @@ void MtpDrafter::norm_rope(float *data, const float *gamma, int rows, int cols,
 }
 
 bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
-                             std::string &err) {
+                             std::string &err, int T_rows, int b2_step) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const int T = 1;
+    const int T = T_rows;
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
@@ -1374,18 +1415,36 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
-        // parts_ has no live value here: the same in-order stream overwrites
-        // active MoE outputs later in record_rest before their combine reads.
-        const uint64_t merge_workspace_floats = uint64_t(max_t_) * uint64_t(K) * uint64_t(N);
-        if (!qsa_decode_attn_batch_try_two_stage(qcur_, pools, ident_, step, cap_, s,
-                attn_scratch_, attn_, T, parts_, merge_workspace_floats, cs))
-            qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (T == 2 && b2_step > 0) {
+            mtp_b2_window_ids(const_cast<int32_t*>(step), (int) window_, b2_step, ident_, cap_, cs);
+            qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, 2, cs);
+        } else {
+            if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+            // parts_ has no live value here: the same in-order stream overwrites
+            // active MoE outputs later in record_rest before their combine reads.
+            const uint64_t merge_workspace_floats = uint64_t(max_t_) * uint64_t(K) * uint64_t(N);
+            if (!qsa_decode_attn_batch_try_two_stage(qcur_, pools, ident_, step, cap_, s,
+                    attn_scratch_, attn_, T, parts_, merge_workspace_floats, cs))
+                qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        }
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
-        native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
-        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        static const bool a770_mtp_qsa_q8 = [] {
+            const char* v = std::getenv("STRATA_A770_QSA_Q8");
+            return v && v[0] == '1';
+        }();
+        if (a770_mtp_qsa_q8 && ((NH * HD) % 32 == 0)) {
+            native_qsa_gate_quantize_q8_1(attn_, qfull_, xq_, (int) NH, (int) HD, T, cs);
+        } else {
+            native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+            native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        }
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
+        static const bool a770_mtp_rest_gr_q8 = [] {
+            const char* v = std::getenv("STRATA_A770_GR_Q8");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool want_mtp_q8 = (b60_gr_q8_requested() && T == 1) || (a770_mtp_rest_gr_q8 && T <= kFusedGrMaxT);
         bool b60_ffn_q8=false;
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -1397,7 +1456,8 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (want_mtp_q8) fa[t].q8_mixed = (native_experts_ ? hit_xq_ : xq_) + size_t(t) * (N / 32) * 36;
             }
             b60_ffn_q8=fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -1407,7 +1467,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
-        nsw.q8_1 = xq_; nsw.x_q8_1=b60_ffn_q8?xq_:nullptr;   // routed experts retain their original Q8_0 input
+        nsw.q8_1 = xq_; nsw.x_q8_1 = b60_ffn_q8 ? (native_experts_ ? hit_xq_ : xq_) : nullptr;   // routed experts retain their original Q8_0 input
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
         static const bool fuse_head_gr = [] {
@@ -1488,7 +1548,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
 #endif
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            if (!b60_ffn_q8) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
@@ -1538,7 +1598,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N; if (want_mtp_q8) fa[t].q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
@@ -1549,7 +1609,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
-                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N; if (want_mtp_q8) fa[t].q8_mixed = xq_ + size_t(t) * (N / 32) * 36;
             }
             b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -1569,6 +1629,28 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                  cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+            return true;
+        }
+        static const bool a770_tree_t4 = [] {
+            const char* v = std::getenv("STRATA_A770_TREE");
+            const char* v2 = std::getenv("STRATA_A770_MTP_FAST_TOP");
+            return (v && v[0] == '1') || (v2 && v2[0] == '1');
+        }();
+        if (T == 2 && b2_step >= 1 && b2_step <= kB2MaxSteps &&
+            m_top4_tok_ != nullptr && m_b2_tok_ != nullptr) {
+            mtp_top4_prob_sel(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
+                              m_top4_tok_ + b2_step * 4, m_top4_prob_ + b2_step * 4,
+                              out_ids_, probs_, cs, top4_scratch_);
+            mtp_top4_prob_sel(head_logits_ + nv, (int) nv, sub ? dvocab_ : nullptr,
+                              m_b2_tok_ + b2_step * 4, m_b2_prob_ + b2_step * 4,
+                              out_ids_ + 1, probs_ + 1, cs, top4_scratch_);
+            return true;
+        }
+        if (a770_tree_t4 && top4_step_rec_ >= 0 && top4_step_rec_ < kTop4MaxSteps &&
+            m_top4_tok_ != nullptr && T == 1) {
+            mtp_top4_prob_sel(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
+                              m_top4_tok_ + top4_step_rec_ * 4, m_top4_prob_ + top4_step_rec_ * 4,
+                              out_ids_, probs_, cs, top4_scratch_);
             return true;
         }
         if (argmax_rows_wanted()) {
@@ -1701,7 +1783,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
+        top4_step_rec_ = coupled ? -1 : 0;
         ok = record_rest(ra, cs_, err);
+        top4_step_rec_ = -1;
         coupled_rec_ = false;
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
@@ -1721,7 +1805,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    const int row = max_t_ + j - 1;
+    const int row = (j < max_t_) ? (max_t_ + j - 1) : (2 * max_t_ + j - max_t_);
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
@@ -1735,11 +1819,40 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
 #endif
     coupled_rec_ = coupled;
     coupled_j_ = j;
-    bool ok = record_forward(1, row, cs_, err);
+    top4_step_rec_ = coupled ? -1 : j;
+    bool ok = record_forward(1, row, cs_, err, false);
+    top4_step_rec_ = -1;
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
+bool MtpDrafter::capture_step_b2(int j, std::string &err) try {
+    if (j < 1 || j > kB2MaxSteps) { err = "mtp: b2 step out of range"; return false; }
+    if (step_b2_exec_[j]) return true;
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int row = 2 * max_t_ + 16 + 2 * (j - 1);
+    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
+        err = "mtp: begin capture b2"; return false;
+    }
+    const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 8},
+                              {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, 2 * g_->n_head}};
+    copy_from_mapped_multi(in, 2, cs_);
+    if (j == 1) mtp_seed_b2(Rin_, HCN, tok_, m_top4_tok_, cs_);
+    coupled_rec_ = false;
+    top4_step_rec_ = j;
+    bool ok = record_front(2, row, cs_, err, false);
+    if (ok) ok = record_rest(row, cs_, err, 2, j);
+    top4_step_rec_ = -1;
+    if (ok) mtp_select_b2(R_, HCN, out_ids_, probs_, Rin_, tok_, m_out_, m_prob_, m_b2_out_, m_b2_prob1_, j, cs_);
+    return finish_capture(cs_, ok, step_b2_exec_[j], "step_b2", err);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1841,7 +1954,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         API to ensure synchronization behavior.
         */
         if (DPCT_CHECK_ERROR(cs_->memcpy(pf_dev_, rec.data(),
-                                         rec.size() * sizeof(int32_t))) != 0) {
+                                         rec.size() * sizeof(int32_t)).wait()) != 0) {
             err = "mtp prefill: the input records upload failed";
             return false;
         }
@@ -1979,9 +2092,27 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     if (!capture_round(T, cp, err)) return false;
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    static const int a770_spec_cap = [] {
+        const char* v = std::getenv("STRATA_A770_SPEC_CAP");
+        return (v && v[0]) ? std::clamp(std::atoi(v), 2, std::min(16, strata::kernels::kWindowMaxT)) : 0;   // 0 = the drafter's own rows
+    }();
+    const int max_steps = std::min(std::max(max_t_, a770_spec_cap) - 1, max_drafts_);
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
+    static const bool a770_b2_on = [] {
+        const char* v = std::getenv("STRATA_A770_TREE_B2");
+        return v && v[0] == '1';
+    }();
+    static const int a770_b2_max = [] {
+        const char* v = std::getenv("STRATA_A770_TREE_B2_STEPS");
+        return (v && v[0]) ? std::clamp(std::atoi(v), 1, kB2MaxSteps) : 4;
+    }();
+    const int b2_lim = std::min(max_steps - 1, a770_b2_max);
+    if (a770_b2_on && !cp) {
+        for (int j = 1; j <= b2_lim; ++j)
+            if (!capture_step_b2(j, err)) return false;
+    }
+    last_b2_steps_ = 0;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -1997,7 +2128,21 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
-        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
+        put((j < max_t_) ? (max_t_ + j - 1) : (2 * max_t_ + j - max_t_), coupled_draft_cell(p, a, j));
+    if (a770_b2_on && !cp && (p + a + 16 < st_.max_cells)) {
+        for (int j = 1; j <= b2_lim; ++j) {
+            const int rb = 2 * max_t_ + 16 + 2 * (j - 1);
+            const int64_t cell0 = p + a + j;
+            const int64_t cell1 = p + a + 8 + j;
+            put(rb, cell0);
+            h_step_[(rb + 1) * 4 + 0] = (int32_t) cell1;
+            h_step_[(rb + 1) * 4 + 1] = (int32_t) (cell0 + 1);
+            h_step_[(rb + 1) * 4 + 2] = (int32_t) ((cell0 + 1) / 4);
+            h_step_[(rb + 1) * 4 + 3] = (int32_t) (cell0 + 1);
+            for (int64_t h = 0; h < NH; ++h) h_pos_[(rb + 1) * NH + h] = (int32_t) cell0;
+            ((volatile int32_t*) h_b2_out_)[j] = -1;
+        }
+    }
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
@@ -2087,6 +2232,56 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         prefetch_ple(drafts[last]);
         n = max_steps;
     } else if (max_steps > 0) {
+        static const bool mtp_kprof_direct = [] {
+            const char* v = std::getenv("STRATA_A770_MTP_KPROF");
+            return v && v[0] == '1';
+        }();
+        if (mtp_kprof_direct && !cp) {
+            using namespace strata::kernels;
+            const int64_t HCN = g_->hc * g_->n_embd;
+            const int ra = 2 * max_t_ - 1;
+            const int64_t N = g_->n_embd;
+            const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+                                      {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
+                                      {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
+            copy_from_mapped_multi(in, 7, cs_);
+            if (!record_front(T, 0, cs_, err)) return false;
+            if (T > 1) {
+                copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+                native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+            }
+            top4_step_rec_ = 0;
+            if (!record_rest(ra, cs_, err)) return false;
+            top4_step_rec_ = -1;
+            mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+            cs_->wait();
+            drafts[0] = ((volatile int32_t*) h_out_)[0];
+            float pj_d = ((volatile float*) h_prob_)[0];
+            if (probs) probs[0] = pj_d;
+            n = 1;
+            float a770_cum_d = 1.0f;
+            const float a770_tau_d = strata::spec::mtp_conf_tau_env();
+            for (int j = 1; j < max_steps && strata::spec::mtp_continue_draft(pj_d, min_p, a770_tau_d, a770_cum_d); ++j) {
+                const int row = (j < max_t_) ? (max_t_ + j - 1) : (2 * max_t_ + j - max_t_);
+                const MappedCopy in2[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
+                                           {pos_ + row * NH, m_pos_ + row * NH, NH}};
+                copy_from_mapped_multi(in2, 2, cs_);
+                top4_step_rec_ = j;
+                if (!record_forward(1, row, cs_, err, false)) return false;
+                top4_step_rec_ = -1;
+                mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+                cs_->wait();
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj_d = ((volatile float*) h_prob_)[j];
+                if (probs) probs[j] = pj_d;
+                ++n;
+            }
+            for (int j = n; j < max_steps; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+            if (n_drafts) *n_drafts = n;
+            ms_draft += ms_since(t0);
+            ++rounds;
+            return true;
+        }
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
             /*
@@ -2101,6 +2296,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
+        }
+        static const bool draft_pipe = [] {
+            const char* v = std::getenv("STRATA_A770_DRAFT_PIPE");
+            return v && v[0] == '1';
+        }();
+        int submitted_upto = 0;
+        if (draft_pipe && max_steps > 1) {
+            if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(cp ? step_exec_c_[1] : step_exec_[1]))) != 0) {
+                err = std::string("mtp draft step pipe: ") + dpct::get_error_string_dummy(0);
+                return false;
+            }
+            submitted_upto = 1;
         }
         (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
         prefetch_ple(tokens[a]);
@@ -2121,27 +2328,112 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
           std::exit(1);
         }
         };
+        const Clock::time_point tp0 = Clock::now();
         wait_step(0);
+        const Clock::time_point tp1 = Clock::now();
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
-        for (int j = 1; j < max_steps && pj >= min_p; ++j) {
-            if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
-                    *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
-                err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
-                return false;
+        static const float a770_pipe_p = [] {
+            const char* v = std::getenv("STRATA_A770_PIPE_P");
+            return v ? std::strtof(v, nullptr) : 2.0f;
+        }();
+        static const float a770_b2_min_p = [] {
+            const char* v = std::getenv("STRATA_A770_TREE_B2_MIN_P");
+            return (v && v[0]) ? std::clamp(std::strtof(v, nullptr), 0.01f, 0.9f) : 0.12f;
+        }();
+        static const float a770_b2_max_p1 = [] {
+            const char* v = std::getenv("STRATA_A770_TREE_B2_MAX_P1");
+            return (v && v[0]) ? std::clamp(std::strtof(v, nullptr), 0.10f, 1.0f) : 0.80f;
+        }();
+        const float p2_0 = (h_top4_prob_ != nullptr) ? ((volatile float*) h_top4_prob_)[1] : 0.0f;
+        const bool do_b2 = a770_b2_on && !cp && !draft_pipe && submitted_upto == 0 && b2_lim >= 1 &&
+                           (p + a + 16 < st_.max_cells) && (p2_0 >= a770_b2_min_p) && (pj <= a770_b2_max_p1);
+        float a770_cum = 1.0f;
+        const float a770_tau = strata::spec::mtp_conf_tau_env();
+        if (do_b2) {
+            float cum0 = pj, cum1 = p2_0;
+            float p0 = pj, p1 = p2_0;
+            int b2_sub = 0;
+            for (int j = 1; j <= b2_lim; ++j) {
+                const bool go0 = (j == 1) || (cum0 >= a770_tau && p0 >= min_p);
+                const bool go1 = (j == 1) || (cum1 >= a770_tau && p1 >= min_p);
+                if (!go0 && !go1) break;
+                if (j > b2_sub) {
+                    if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*step_b2_exec_[j])) != 0) {
+                        err = std::string("mtp draft b2 step: ") + dpct::get_error_string_dummy(0);
+                        return false;
+                    }
+                    b2_sub = j;
+                }
+                if (j < b2_lim && j + 1 > b2_sub && (p0 >= a770_pipe_p || p1 >= a770_pipe_p)) {
+                    if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*step_b2_exec_[j + 1])) != 0) {
+                        err = std::string("mtp draft b2 pipe: ") + dpct::get_error_string_dummy(0);
+                        return false;
+                    }
+                    b2_sub = j + 1;
+                }
+                (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
+                prefetch_ple(drafts[j - 1]);
+                {
+                    uint32_t spins = 0;
+                    while (((volatile int32_t*) h_b2_out_)[j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+                        _mm_pause();
+#endif
+                        if ((++spins & 1023u) == 0 && ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;
+                    }
+                }
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                p0 = ((volatile float*) h_prob_)[j];
+                p1 = ((volatile float*) h_b2_prob1_)[j];
+                if (probs) probs[j] = p0;
+                cum0 *= p0;
+                cum1 *= p1;
+                pj = p0;
+                ++n;
+                last_b2_steps_ = j;
+            }
+            // If Branch 0 is still confident past b2_lim, continue B=1 steps from b2_lim+1!
+            a770_cum = cum0;
+            for (int j = b2_lim + 1; j < max_steps && strata::spec::mtp_continue_draft(pj, min_p, a770_tau, a770_cum); ++j) {
+                if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
+                    err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
+                    return false;
+                }
+                (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
+                prefetch_ple(drafts[j - 1]);
+                wait_step(j);
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj = ((volatile float*) h_prob_)[j];
+                if (probs) probs[j] = pj;
+                ++n;
+            }
+        } else {
+        static const float a770_high_t_min_p = [] {
+            const char* v = std::getenv("STRATA_A770_HIGH_T_MIN_P");
+            return (v && v[0]) ? std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f) : 0.0f;
+        }();
+        for (int j = 1; j < max_steps; ++j) {
+            const float step_min_p = (j >= 7 && a770_high_t_min_p > min_p) ? a770_high_t_min_p : min_p;
+            if (!strata::spec::mtp_continue_draft(pj, step_min_p, a770_tau, a770_cum)) break;
+            if (j > submitted_upto) {
+                if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
+                        *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
+                    err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
+                    return false;
+                }
+                submitted_upto = j;
+            }
+            const float next_pipe_p = (j + 1 >= 7 && a770_high_t_min_p > a770_pipe_p) ? a770_high_t_min_p : a770_pipe_p;
+            if ((draft_pipe || pj >= next_pipe_p) && j + 1 < max_steps && j + 1 > submitted_upto) {
+                if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
+                        *(cp ? step_exec_c_[j + 1] : step_exec_[j + 1]))) != 0) {
+                    err = std::string("mtp draft step pipe: ") + dpct::get_error_string_dummy(0);
+                    return false;
+                }
+                submitted_upto = j + 1;
             }
             (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
             prefetch_ple(drafts[j - 1]);
@@ -2151,23 +2443,27 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = pj;
             ++n;
         }
+        }
+        const Clock::time_point tp2 = Clock::now();
         prefetch_ple(drafts[n - 1]);
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
         }
+        static const bool mtp_prof = [] { const char* v = std::getenv("STRATA_A770_MTP_PROF"); return v && v[0] == '1'; }();
+        if (mtp_prof) {
+            static double p_r0 = 0, p_st = 0, p_wt = 0; static int64_t p_n = 0, p_steps = 0;
+            const Clock::time_point tp3 = Clock::now();
+            p_r0 += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            p_st += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            p_wt += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
+            p_n += 1; p_steps += (n - 1);
+            if ((p_n % 100) == 0)
+                std::fprintf(stderr, "strata mtp prof (%lld rounds): round0=%.2f ms, steps=%.2f ms (%.2f ms/step, avg %.2f extra steps), tail_wait=%.2f ms\n",
+                             (long long) p_n, p_r0 / p_n, p_st / p_n, p_steps ? p_st / p_steps : 0.0, (double) p_steps / p_n, p_wt / p_n);
+        }
     }
-    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    for (int j = n; j < max_steps; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     ms_draft += ms_since(t0);
     ++rounds;

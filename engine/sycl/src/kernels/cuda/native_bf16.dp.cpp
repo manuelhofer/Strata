@@ -533,7 +533,12 @@ bool qwen4_mmvf_shape(int64_t n_in, int64_t n_out, dpct::queue_ptr queue) {
         const char* v = std::getenv("STRATA_BMG_MMVF_SG16");
         return v == nullptr || v[0] != '0';
     }();
-    if (n_in != 2048 || n_out < 16 || !qwen4_bmg::verify(queue->get_device())) return false;
+    // Arc A-series (opt-in STRATA_A770_MMVF16=1): the SIMD16 projections
+    static const bool a770 = [&] {
+        const char* v = std::getenv("STRATA_A770_MMVF16");
+        return v && v[0] == '1' && strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Alchemist;
+    }();
+    if (n_in != 2048 || n_out < 16 || !(a770 || qwen4_bmg::verify(queue->get_device()))) return false;
     if (bmg_all) return true;
     return (n_out == 128 || n_out == 256 || n_out == 512) && qwen4_bmg::dense_gdn();
 }

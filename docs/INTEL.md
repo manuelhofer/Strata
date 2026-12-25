@@ -319,6 +319,8 @@ quantized, so bits differ from the FP16 path (KL 2e-4 nats mean over 6,002 posit
 
 ## Arc A750 and the other Alchemist cards
 
+One Arc A770 16 GB with Qwen4-35B-A3B, tuned source and settings step by step: [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md).
+
 An Alchemist card (A750, A770 and so on) has no FP64 hardware, and the A750 runs on the `i915` driver. `./setup.sh --backend sycl`
 writes a different config for an `i915` card, and a 300 MiB VRAM reserve and `--draft-vocab en` for any card under 12 GB.
 
@@ -713,7 +715,6 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_MMVQ_KREG=1` | off | Register-cached activation tiles in dense `native_mmvq` projections |
 | `STRATA_IQ_DECODE_FAST=1` | off | Bitwise-equal packed lookup/sign IQ table decode in grouped expert decode (`STRATA_IQ_DECODE_FAST_FMTS` filters GGUF types) |
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
-| `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
 | `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
 | `STRATA_HC_Q8=1` | off (SYCL) | Read GGUF `Q8_0` hyper-connection down/up/inject projections directly in decode |
 | `STRATA_GR_FUSED=1` | off | Fused hyper-connection RMSNorm + projection read kernel in `fused_gr` |
@@ -725,6 +726,8 @@ Every optimization switch below is **off by default** so existing single-card an
 
 Rollback and platform safety switches:
 
+- `STRATA_QSA_TOPK_SCAN=0` goes back to the serial digit search of the wide QSA top-k (very long contexts). By default a work-group scan
+  finds the same ids.
 - `STRATA_WIN_L0_DIRECT_COPY=0` disables the Windows direct Level Zero immediate copy-command-list path (`zeCommandListAppendMemoryCopy`) that bypasses the `urEnqueueUSMMemcpy` per-call host handle leak (#6162).
 - `STRATA_OWNED_PRICE=0` reverts startup `--no-prefill-borrow` VRAM pricing from exact `Prefill::bytes_needed_owned` to the older linear formula (#6743).
 - `STRATA_SYCL_NO_GRAPH=1` forces eager verify-window execution without SYCL `command_graph` capture/replay (#5505).

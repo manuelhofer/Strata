@@ -84,6 +84,29 @@ public:
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    static constexpr int kTop4MaxSteps = 8;
+    static constexpr int kB2MaxSteps = 5;
+    void last_top4(int step, int32_t tok4[4], float prob4[4]) const {
+        if (h_top4_tok_ == nullptr || h_top4_prob_ == nullptr || step < 0 || step >= kTop4MaxSteps) {
+            for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
+            return;
+        }
+        for (int k = 0; k < 4; ++k) {
+            tok4[k] = ((const volatile int32_t*) h_top4_tok_)[step * 4 + k];
+            prob4[k] = ((const volatile float*) h_top4_prob_)[step * 4 + k];
+        }
+    }
+    int last_b2_steps() const { return last_b2_steps_; }
+    void last_b2_top4(int step, int32_t tok4[4], float prob4[4]) const {
+        if (h_b2_tok_ == nullptr || h_b2_prob_ == nullptr || step < 1 || step > kB2MaxSteps) {
+            for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
+            return;
+        }
+        for (int k = 0; k < 4; ++k) {
+            tok4[k] = ((const volatile int32_t*) h_b2_tok_)[step * 4 + k];
+            prob4[k] = ((const volatile float*) h_b2_prob_)[step * 4 + k];
+        }
+    }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
@@ -186,20 +209,22 @@ public:
 
 private:
     bool record_forward(int T, int step_row0, dpct::queue_ptr cs,
-                        std::string &err);
+                        std::string &err, bool write_host = true);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, dpct::queue_ptr cs, std::string &err);
+    bool record_front(int T, int row0, dpct::queue_ptr cs, std::string &err, bool write_host = true);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
-    bool record_rest(int step_row, dpct::queue_ptr cs, std::string &err);
+    bool record_rest(int step_row, dpct::queue_ptr cs, std::string &err, int T_rows = 1, int b2_step = 0);
     void norm_rope(float *data, const float *gamma, int rows, int cols,
                    const int32_t *p, dpct::queue_ptr cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    bool capture_step_b2(int j, std::string& err);
     dpct::experimental::command_graph_exec_ptr step_exec_[strata::kernels::kWindowMaxT + 1] = {};
+    dpct::experimental::command_graph_exec_ptr step_b2_exec_[kB2MaxSteps + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
@@ -285,6 +310,15 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    int32_t *h_top4_tok_ = nullptr, *m_top4_tok_ = nullptr;
+    float *h_top4_prob_ = nullptr, *m_top4_prob_ = nullptr;
+    int32_t *h_b2_tok_ = nullptr, *m_b2_tok_ = nullptr;
+    float *h_b2_prob_ = nullptr, *m_b2_prob_ = nullptr;
+    int32_t *h_b2_out_ = nullptr, *m_b2_out_ = nullptr;
+    float *h_b2_prob1_ = nullptr, *m_b2_prob1_ = nullptr;
+    int last_b2_steps_ = 0;
+    void* top4_scratch_ = nullptr;
+    int top4_step_rec_ = -1;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;

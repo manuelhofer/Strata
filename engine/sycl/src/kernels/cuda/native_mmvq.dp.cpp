@@ -63,6 +63,10 @@
 #include <cmath>
 
 namespace strata::kernels {
+bool a770_q6k_planar_xmx_mmvq(const uint8_t* ql, const uint8_t* qh, const uint8_t* sc, const void* d_half,
+                              const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                              const int32_t* active_rows, int n_active, void* stream);
+bool a770_q8_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 namespace {
 
 #ifndef STRATA_MMVQ_UNROLL
@@ -206,8 +210,18 @@ __dpct_inline__ void native_quantize_q8_1_kernel(const float *__restrict__ x,
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    const int ib = i / Q8K, lane = i % Q8K;
+    auto sg = item_ct1.get_sub_group();
+    const uint32_t qb = (uint32_t)(uint8_t)q;
+    const int b4 = lane << 2;
+    const uint32_t q0 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 : 0);
+    const uint32_t q1 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 1 : 0);
+    const uint32_t q2 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 2 : 0);
+    const uint32_t q3 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 3 : 0);
+    if (lane < 8) {
+        reinterpret_cast<uint32_t*>(y[ib].qs)[lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+    if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
 __dpct_inline__ void
@@ -219,19 +233,23 @@ native_swiglu_quantize_q8_1_kernel(const float *__restrict__ gate,
                   int(item_ct1.get_local_id(2));
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
-    /*
-    DPCT1013: The rounding mode could not be specified and the generated
-    code may have different accuracy than the original code. Verify the
-    correctness. SYCL math built-in function rounding mode is aligned with
-    OpenCL C 1.2 standard.
-    */
     const float xi = gi / (1.0f + sycl::native::exp(-gi)) * up[i];
     const float amax = warp_max(sycl::fabs(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    const int ib = i / Q8K, lane = i % Q8K;
+    auto sg = item_ct1.get_sub_group();
+    const uint32_t qb = (uint32_t)(uint8_t)q;
+    const int b4 = lane << 2;
+    const uint32_t q0 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 : 0);
+    const uint32_t q1 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 1 : 0);
+    const uint32_t q2 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 2 : 0);
+    const uint32_t q3 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 3 : 0);
+    if (lane < 8) {
+        reinterpret_cast<uint32_t*>(y[ib].qs)[lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+    if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -2645,6 +2663,31 @@ struct Wide32IQ4NL {
         return dot(r, act(xb, 0));
     }
 };
+struct Wide32Q40 {
+    using Block = Q40Block;
+    static constexpr int LPB = 1;
+    struct W { sycl::int4 lo, hi; float d; };
+    struct A { sycl::int4 q0, q1; float d, s; };
+    static W load(const Block* b, int) {
+        W r;
+        const sycl::int4 q = load16_a2(b->qs);
+        const uint32_t v[4] = {(uint32_t) q.x(), (uint32_t) q.y(), (uint32_t) q.z(), (uint32_t) q.w()};
+        r.lo = sycl::int4((int)(v[0] & 0x0f0f0f0fu), (int)(v[1] & 0x0f0f0f0fu), (int)(v[2] & 0x0f0f0f0fu), (int)(v[3] & 0x0f0f0f0fu));
+        r.hi = sycl::int4((int)((v[0] >> 4) & 0x0f0f0f0fu), (int)((v[1] >> 4) & 0x0f0f0f0fu), (int)((v[2] >> 4) & 0x0f0f0f0fu), (int)((v[3] >> 4) & 0x0f0f0f0fu));
+        r.d = (float) b->d;
+        return r;
+    }
+    static A act(const Q81Block* xb, int) {
+        const sycl::float2 ds = (xb->ds).template convert<float, sycl::rounding_mode::automatic>();
+        return {ld_q8_16(xb, 0), ld_q8_16(xb, 1), ds.x(), ds.y()};
+    }
+    static float dot(const W& r, const A& a) {
+        return r.d * ((float) dp4a4(r.hi, a.q1, dp4a4(r.lo, a.q0, 0)) * a.d - 8.0f * a.s);
+    }
+    static float apply(const W& r, const Q81Block* xb) {
+        return dot(r, act(xb, 0));
+    }
+};
 template <typename F, int NCOLS, int RPW>
 void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                    float* __restrict__ y, int n_in, int n_out) {
@@ -2746,6 +2789,17 @@ void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, 
 #undef STRATA_W32R
     }
     const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+    // Alchemist (A770): since intel-graphics-compiler 2.43 this kernel spills at 128 registers from 4 columns on
+    // (T=4 windows 85 instead of ~50 ms). 256 registers, as launch_wide / launch_q6k_wide do. STRATA_MMVQ_LARGE_GRF=0: as before.
+    if constexpr (NCOLS >= 4) {
+        if (mmvq_large_grf(s)) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_grf256, F, dpct_kernel_scalar<NCOLS>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+                sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_wide32_kernel<F, NCOLS>(w, x, y, n_in, n_out); });
+            return;
+        }
+    }
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32, F, dpct_kernel_scalar<NCOLS>>>(
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_wide32_kernel<F, NCOLS>(w, x, y, n_in, n_out); });
@@ -2754,10 +2808,74 @@ inline bool wide_32() {   // STRATA_MMVQ_WIDE_32=0: Q8_0/IQ4_NL through the smal
     static const bool v = std::getenv("STRATA_MMVQ_WIDE_32") == nullptr || std::atoi(std::getenv("STRATA_MMVQ_WIDE_32")) != 0;
     return v;
 }
+template <typename F, int MAX_NC>
+void native_mmvq_wide32_s16_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                   float* __restrict__ y, int n_in, int n_out, int nc) {
+    constexpr int SG16 = 16, W16 = 8;
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    const int row = int(item.get_group(2)) * W16 + warp;
+    if (row >= n_out) return;
+    constexpr int BPS = SG16 / F::LPB;
+    const int blocks_per_row = n_in / 32;
+    const int l = lane % F::LPB, sub = lane / F::LPB;
+    const size_t first = std::size_t(row) * blocks_per_row;
+    float acc[MAX_NC];
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) acc[j] = 0.0f;
+    for (int kb = sub; kb < blocks_per_row; kb += BPS) {
+        const typename F::W wv = F::load(w + first + kb, l);
+#pragma unroll
+        for (int j = 0; j < MAX_NC; ++j) {
+            if (j < nc) acc[j] += F::apply(wv, x + std::size_t(j) * blocks_per_row + kb);
+        }
+    }
+    auto sg = item.get_sub_group();
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) {
+        if (j < nc) {
+            float v = acc[j];
+#pragma unroll
+            for (int o = SG16 / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        }
+    }
+}
+template <typename F, int MAX_NC>
+void launch_wide32_s16(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int nc, dpct::queue_ptr s) {
+    constexpr int SG16 = 16, W16 = 8;
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const unsigned blocks = unsigned((std::size_t(n_out) + W16 - 1) / W16);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_s16_grf256, F, dpct_kernel_scalar<MAX_NC>>>(
+        sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, W16, SG16), sycl::range(1, W16, SG16)),
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide32_s16_kernel<F, MAX_NC>(w, x, y, n_in, n_out, nc); });
+}
 template <typename F>
 bool try_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!wide_32() || ncols < 1 || ncols > 8 || n_in % 32 != 0) return false;
+    if (!wide_32() || ncols < 1 || ncols > 16 || n_in % 32 != 0) return false;
     const auto s = strata::q_of(stream);
+    static const bool a770_wide16 = [] {
+        const char* v = std::getenv("STRATA_A770_WIDE16");
+        return v && v[0] == '1';
+    }();
+    if constexpr (!std::is_same_v<F, PackedWide32Q8>) {
+        if (a770_wide16 && ncols <= 8) {
+            switch (ncols) {
+                case 1: launch_wide32_s16<F, 1>(weights, x_q8_1, y, n_in, n_out, 1, s); return true;
+                case 2: launch_wide32_s16<F, 2>(weights, x_q8_1, y, n_in, n_out, 2, s); return true;
+                case 3: launch_wide32_s16<F, 3>(weights, x_q8_1, y, n_in, n_out, 3, s); return true;
+                case 4: launch_wide32_s16<F, 4>(weights, x_q8_1, y, n_in, n_out, 4, s); return true;
+                case 5: launch_wide32_s16<F, 5>(weights, x_q8_1, y, n_in, n_out, 5, s); return true;
+                case 6: launch_wide32_s16<F, 6>(weights, x_q8_1, y, n_in, n_out, 6, s); return true;
+                case 7: launch_wide32_s16<F, 7>(weights, x_q8_1, y, n_in, n_out, 7, s); return true;
+                default: launch_wide32_s16<F, 8>(weights, x_q8_1, y, n_in, n_out, 8, s); return true;
+            }
+        }
+    } else if (ncols > 8) {
+        return false;
+    }
     switch (ncols) {
         case 1: launch_wide32<F, 1>(weights, x_q8_1, y, n_in, n_out, s); return true;
         case 2: launch_wide32<F, 2>(weights, x_q8_1, y, n_in, n_out, s); return true;
@@ -2766,7 +2884,15 @@ bool try_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, int
         case 5: launch_wide32<F, 5>(weights, x_q8_1, y, n_in, n_out, s); return true;
         case 6: launch_wide32<F, 6>(weights, x_q8_1, y, n_in, n_out, s); return true;
         case 7: launch_wide32<F, 7>(weights, x_q8_1, y, n_in, n_out, s); return true;
-        default: launch_wide32<F, 8>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 8: launch_wide32<F, 8>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 9: launch_wide32<F, 9>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 10: launch_wide32<F, 10>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 11: launch_wide32<F, 11>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 12: launch_wide32<F, 12>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 13: launch_wide32<F, 13>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 14: launch_wide32<F, 14>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        case 15: launch_wide32<F, 15>(weights, x_q8_1, y, n_in, n_out, s); return true;
+        default: launch_wide32<F, 16>(weights, x_q8_1, y, n_in, n_out, s); return true;
     }
 }
 
@@ -3309,7 +3435,12 @@ void qwen4_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, sycl::q
 template <int NCOLS>
 void q8_packed_launch(const Q8Packed &w, const Q81Block *x, float *y,
                       dpct::queue_ptr s) {
-    if ((strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa() || strata::qwen4_bmg::dense_gdn()) && strata::qwen4_bmg::verify(s->get_device())) {
+    static const bool a770_q8p = [] {
+        const char* v = std::getenv("STRATA_A770_Q8_PACKED");
+        return v && v[0] == '1';
+    }();
+    if (((strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa() || strata::qwen4_bmg::dense_gdn()) && strata::qwen4_bmg::verify(s->get_device())) ||
+        (a770_q8p && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Alchemist)) {
         qwen4_packed_launch<NCOLS>(w, x, y, s);
         return;
     }
@@ -3666,12 +3797,69 @@ void native_mmvq_q6k_planar_kernel(const uint8_t* __restrict__ qlp, const uint8_
     }
 }
 
+template <int MAX_NC>
+void native_mmvq_q6k_planar_wide_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
+                                        const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
+                                        const Q81Block* __restrict__ x, float* __restrict__ y,
+                                        int n_in, int n_out, int nc,
+                                        const uint32_t* __restrict__ ban_mask = nullptr,
+                                        const int32_t* __restrict__ active_rows = nullptr,
+                                        int n_active = 0);
+
+struct TokenBan {
+    const int32_t* ids = nullptr; int n = 0; int n_out = 0;
+    const uint32_t* mask = nullptr;
+    const int32_t* active = nullptr; int n_active = 0;
+};
+inline TokenBan& token_ban() { static TokenBan t; return t; }
+inline int a770_ban_skip_mode() {
+    static const int m = [] { const char* e = std::getenv("STRATA_A770_BAN_SKIP"); return e ? std::atoi(e) : 0; }();
+    return m;
+}
+
 template <int NCOLS>
-void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queue_ptr s) {
-    const unsigned blocks = unsigned((std::size_t(w.n_out) + WARPS - 1) / WARPS);
+void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queue_ptr s,
+                      const uint32_t* ban_mask = nullptr, const int32_t* active_rows = nullptr, int n_active = 0) {
+    const bool compact = (active_rows != nullptr && n_active > 0);
+    const unsigned blocks = unsigned((std::size_t(compact ? n_active : w.n_out) + WARPS - 1) / WARPS);
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
+    // Arc A-series, opt-in STRATA_A770_Q6H: 1 = the activation loads sit inside the second column loop (fewer values live at
+    // once, no register spill), registers as before; 2 = the same with 256 registers at one column too; 3 = the default kernel, 256 registers at one column.
+    static const int a770_q6h = [s] {
+        const char* e = std::getenv("STRATA_A770_Q6H");
+        return e && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Alchemist ? std::atoi(e) : 0;
+    }();
+    // only the wide kernel knows the ban mask and the list of allowed rows, so it also serves every other setting when one is given
+    const bool banned = ban_mask != nullptr || compact;
+    if (a770_q6h == 1 || a770_q6h == 2 || banned) {
+        const auto range = sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP));
+        if (a770_q6h != 0 ? (NCOLS > 1 || a770_q6h >= 2) : (NCOLS > 1 && mmvq_large_grf(s))) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_a770_grf256, dpct_kernel_scalar<NCOLS>>>(
+                range, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    native_mmvq_q6k_planar_wide_kernel<NCOLS>(ql, qh, sc, d, x, y, n_in, n_out, NCOLS, ban_mask, active_rows, n_active);
+                });
+        } else {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_a770, dpct_kernel_scalar<NCOLS>>>(
+                range, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    native_mmvq_q6k_planar_wide_kernel<NCOLS>(ql, qh, sc, d, x, y, n_in, n_out, NCOLS, ban_mask, active_rows, n_active);
+                });
+        }
+        return;
+    }
+    if constexpr (NCOLS == 1) {
+        if (a770_q6h == 3) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_one_grf256, dpct_kernel_scalar<NCOLS>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+                sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    native_mmvq_q6k_planar_kernel<NCOLS>(ql, qh, sc, d, x, y, n_in, n_out);
+                });
+            return;
+        }
+    }
     if constexpr (NCOLS > 1) {   // same rule as the GGUF-layout wide kernel (#2207): the multi-column kernel spills at 128 GRF on Alchemist
         if (mmvq_large_grf(s) || (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage)) {
             strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_grf256, dpct_kernel_scalar<NCOLS>>>(
@@ -3694,11 +3882,28 @@ template <int MAX_NC>
 void native_mmvq_q6k_planar_wide_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
                                         const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
                                         const Q81Block* __restrict__ x, float* __restrict__ y,
-                                        int n_in, int n_out, int nc) {
+                                        int n_in, int n_out, int nc,
+                                        const uint32_t* __restrict__ ban_mask,
+                                        const int32_t* __restrict__ active_rows,
+                                        int n_active) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row = int(item.get_group(2)) * WARPS + warp;
-    if (row >= n_out) return;
+    const int widx = int(item.get_group(2)) * WARPS + warp;
+    int row = widx;
+    if (active_rows != nullptr) {
+        if (widx >= n_active) return;
+        row = active_rows[widx];
+    } else {
+        if (row >= n_out) return;
+        if (ban_mask != nullptr && ((ban_mask[row >> 5] >> (row & 31)) & 1u)) {
+            if (lane == 0) {
+#pragma unroll
+                for (int j = 0; j < MAX_NC; ++j)
+                    if (j < nc) y[std::size_t(j) * n_out + row] = -1000.0f;
+            }
+            return;
+        }
+    }
     const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
     const int g = lane & 7, sub = lane >> 3;
     const int vh_shift = 2 * ((g & 3) >> 1);
@@ -3753,8 +3958,10 @@ void native_mmvq_q6k_planar_wide_kernel(const uint8_t* __restrict__ qlp, const u
 }
 
 template <int MAX_NC>
-void q6_planar_wide_launch(const Q6Planar& w, const Q81Block* x, float* y, int nc, dpct::queue_ptr s) {
-    const unsigned blocks = unsigned((std::size_t(w.n_out) + WARPS - 1) / WARPS);
+void q6_planar_wide_launch(const Q6Planar& w, const Q81Block* x, float* y, int nc, dpct::queue_ptr s,
+                           const int32_t* active_rows = nullptr, int n_active = 0) {
+    const bool compact = (active_rows != nullptr && n_active > 0);
+    const unsigned blocks = unsigned((std::size_t(compact ? n_active : w.n_out) + WARPS - 1) / WARPS);
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
@@ -3762,8 +3969,20 @@ void q6_planar_wide_launch(const Q6Planar& w, const Q81Block* x, float* y, int n
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
-            native_mmvq_q6k_planar_wide_kernel<MAX_NC>(ql, qh, sc, d, x, y, n_in, n_out, nc);
+            native_mmvq_q6k_planar_wide_kernel<MAX_NC>(ql, qh, sc, d, x, y, n_in, n_out, nc, nullptr, active_rows, n_active);
         });
+}
+
+// Opt-in STRATA_TOKEN_BAN=<file of int32 token ids>: these rows of the main output head get a logit no sampler picks. Applied right
+// after the head product, so every path that reads the head (single token, window, first token) sees the same logits. Off by default.
+inline void token_ban_apply(float* y, int n_out, int ncols, dpct::queue_ptr s) {
+    const TokenBan t = token_ban();
+    if (t.ids == nullptr || n_out != t.n_out) return;
+    const int32_t* ids = t.ids;
+    s->parallel_for(sycl::range<1>((size_t) t.n), [=](sycl::id<1> i) {
+        const size_t row = (size_t) ids[i[0]];
+        for (int c = 0; c < ncols; ++c) y[(size_t) c * (size_t) n_out + row] = -1000.0f;
+    });
 }
 
 // every registered matrix is served here whatever the column count (more than 8: in chunks of 8), so a converted matrix is
@@ -3786,6 +4005,29 @@ bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             float* yy = y + std::size_t(c0) * n_out;
             q6_planar_wide_launch<32>(found->second, x, yy, nc, s);
         }
+        token_ban_apply(y, n_out, ncols, s);
+        launch_check();
+        return true;
+    }
+    const TokenBan ts = token_ban();
+    const int smode = a770_ban_skip_mode();
+    const bool use_compact = (smode >= 2 && ts.active != nullptr && ts.n_active > 0 && ts.n_out == n_out);
+    static const int a770_q6_xmx_min = [] { const char* e = std::getenv("STRATA_A770_Q6_XMX"); return e ? std::atoi(e) : 0; }();
+    if (a770_q6_xmx_min > 0 && ncols >= a770_q6_xmx_min &&
+        a770_q6k_planar_xmx_mmvq(found->second.ql, found->second.qh, found->second.sc, found->second.d,
+                                 x_q8_1, y, n_in, n_out, ncols,
+                                 use_compact ? ts.active : nullptr, use_compact ? ts.n_active : 0, stream)) {
+        token_ban_apply(y, n_out, ncols, s);
+        launch_check();
+        return true;
+    }
+    const uint32_t* smask = (!use_compact && smode == 1 && ts.mask != nullptr && ts.n_out == n_out) ? ts.mask : nullptr;
+    const int32_t* sact = use_compact ? ts.active : nullptr;
+    const int snact = use_compact ? ts.n_active : 0;
+    if (ncols > 8 && ncols <= 16 && use_compact) {
+        if (ncols <= 12) q6_planar_wide_launch<12>(found->second, static_cast<const Q81Block*>(x_q8_1), y, ncols, s, sact, snact);
+        else q6_planar_wide_launch<16>(found->second, static_cast<const Q81Block*>(x_q8_1), y, ncols, s, sact, snact);
+        token_ban_apply(y, n_out, ncols, s);
         launch_check();
         return true;
     }
@@ -3794,16 +4036,17 @@ bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
         float* yy = y + std::size_t(c0) * n_out;
         switch (nc) {
-            case 1: q6_planar_launch<1>(found->second, x, yy, s); break;
-            case 2: q6_planar_launch<2>(found->second, x, yy, s); break;
-            case 3: q6_planar_launch<3>(found->second, x, yy, s); break;
-            case 4: q6_planar_launch<4>(found->second, x, yy, s); break;
-            case 5: q6_planar_launch<5>(found->second, x, yy, s); break;
-            case 6: q6_planar_launch<6>(found->second, x, yy, s); break;
-            case 7: q6_planar_launch<7>(found->second, x, yy, s); break;
-            default: q6_planar_launch<8>(found->second, x, yy, s); break;
+            case 1: q6_planar_launch<1>(found->second, x, yy, s, smask, sact, snact); break;
+            case 2: q6_planar_launch<2>(found->second, x, yy, s, smask, sact, snact); break;
+            case 3: q6_planar_launch<3>(found->second, x, yy, s, smask, sact, snact); break;
+            case 4: q6_planar_launch<4>(found->second, x, yy, s, smask, sact, snact); break;
+            case 5: q6_planar_launch<5>(found->second, x, yy, s, smask, sact, snact); break;
+            case 6: q6_planar_launch<6>(found->second, x, yy, s, smask, sact, snact); break;
+            case 7: q6_planar_launch<7>(found->second, x, yy, s, smask, sact, snact); break;
+            default: q6_planar_launch<8>(found->second, x, yy, s, smask, sact, snact); break;
         }
     }
+    if (smask == nullptr) token_ban_apply(y, n_out, ncols, s);
     launch_check();
     return true;
 }
@@ -3884,6 +4127,7 @@ bool native_q6_k_planar_enabled() {
     return enabled;
 }
 
+bool native_token_ban_active() { return token_ban().ids != nullptr; }
 bool native_q6_k_is_planar(const void* weights) { return q6_planar_registry().count(weights) != 0; }
 
 // Converts a GGUF-layout Q6_K matrix (a device allocation of the caller's) to the planar layout: a new allocation holds the
@@ -3923,6 +4167,37 @@ void* native_q6_k_planar_adopt(void* weights, int n_in, int n_out, const char* w
     q.wait();
     sycl::free(weights, q);
     q6_planar_registry()[dev] = q6_planar_make(dev, nb, n_in, n_out);
+    if (const char* f = std::getenv("STRATA_TOKEN_BAN"); f != nullptr && *f != '\0' && std::strcmp(what, "output head") == 0) {
+        std::vector<int32_t> ids;
+        if (std::FILE* h = std::fopen(f, "rb")) {
+            int32_t v;
+            while (std::fread(&v, 4, 1, h) == 1) if (v >= 0 && v < n_out) ids.push_back(v);
+            std::fclose(h);
+        }
+        int32_t* p = ids.empty() || ids.size() >= (std::size_t) n_out ? nullptr : sycl::malloc_device<int32_t>(ids.size(), q);
+        uint32_t* mdev = nullptr;
+        int32_t* adev = nullptr;
+        int n_act = 0;
+        if (p != nullptr) {
+            q.memcpy(p, ids.data(), ids.size() * 4).wait();
+            const std::size_t nwords = (std::size_t(n_out) + 31u) / 32u;
+            std::vector<uint32_t> hmask(nwords, 0u);
+            for (int32_t id : ids) hmask[std::size_t(id) >> 5] |= (1u << (id & 31));
+            mdev = sycl::malloc_device<uint32_t>(nwords, q);
+            if (mdev != nullptr) q.memcpy(mdev, hmask.data(), nwords * 4).wait();
+            std::vector<int32_t> hact;
+            hact.reserve((std::size_t) n_out - ids.size());
+            for (int32_t r = 0; r < n_out; ++r)
+                if (!((hmask[std::size_t(r) >> 5] >> (r & 31)) & 1u)) hact.push_back(r);
+            n_act = (int) hact.size();
+            if (n_act > 0) {
+                adev = sycl::malloc_device<int32_t>((std::size_t) n_act, q);
+                if (adev != nullptr) q.memcpy(adev, hact.data(), (std::size_t) n_act * 4).wait();
+            }
+            token_ban() = TokenBan{p, (int) ids.size(), n_out, mdev, adev, n_act};
+        }
+        std::fprintf(stderr, "strata: STRATA_TOKEN_BAN: %zu of %d tokens are never picked (%s)\n", p != nullptr ? ids.size() : (std::size_t) 0, n_out, f);
+    }
     std::fprintf(stderr, "strata: STRATA_Q6_PLANAR: the %s (%d x %d) is stored as 16-byte-aligned planes (same bytes)\n", what, n_out, n_in);
     return dev;
 }
@@ -3966,6 +4241,40 @@ void* native_q6_k_planar_gather(const void* planar, int n_in, const int32_t* row
 catch (sycl::exception const& exc) {
     std::fprintf(stderr, "strata: STRATA_Q6_PLANAR gather failed: %s\n", exc.what());
     return nullptr;
+}
+
+bool native_q6_k_planar_unpack_rows(const void* planar, int n_in, const int32_t* rows_dev, int64_t n_sel, uint8_t* out_host) try {
+    const auto found = q6_planar_registry().find(planar);
+    if (found == q6_planar_registry().end() || found->second.n_in != n_in || n_sel <= 0 || out_host == nullptr) return false;
+    auto& q = dpct::get_in_order_queue();
+    const int nbr = n_in / 256;
+    const std::size_t nb = std::size_t(nbr) * std::size_t(n_sel);
+    const std::size_t total = nb * 210;
+    uint8_t* dev = sycl::malloc_device<uint8_t>(total, q);
+    if (dev == nullptr) return false;
+    const Q6Planar src = found->second;
+    q.parallel_for(sycl::range<1>(nb), [=](sycl::id<1> id) {
+        const std::size_t b = id[0];
+        const std::size_t i = b / nbr, j = b - i * nbr;
+        const std::size_t sb = std::size_t(rows_dev[i]) * nbr + j;
+        uint8_t* dst = dev + b * 210;
+        for (int k = 0; k < 128; ++k) dst[k] = src.ql[sb * 128 + k];
+        for (int k = 0; k < 64; ++k) dst[128 + k] = src.qh[sb * 64 + k];
+        for (int g = 0; g < 8; ++g) {
+            const int so = 8 * (g >> 2) + (g & 3);
+            dst[192 + so]     = src.sc[sb * 16 + 2 * g];
+            dst[192 + so + 4] = src.sc[sb * 16 + 2 * g + 1];
+        }
+        const uint16_t d = reinterpret_cast<const uint16_t*>(src.d)[sb];
+        dst[208] = uint8_t(d & 0xff);
+        dst[209] = uint8_t(d >> 8);
+    }).wait();
+    q.memcpy(out_host, dev, total).wait();
+    sycl::free(dev, q);
+    return true;
+}
+catch (...) {
+    return false;
 }
 
 bool native_q6_k_pack(const void *weights, int n_in, int n_out,
@@ -4892,8 +5201,12 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+bool a770_q4_0_esimd_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    static const bool q4_esimd = [] { const char* e = std::getenv("STRATA_A770_Q4_ESIMD"); return e && e[0] == '1'; }();
+    if (q4_esimd && a770_q4_0_esimd_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, strata::q_of(stream))) { launch_check(); return; }
+    if (try_wide32<Wide32Q40>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -5055,7 +5368,12 @@ bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, flo
     if (first == reg.end() || second == reg.end() || first->second.n_in != n_in || first->second.n_out != n_out ||
         second->second.n_in != n_in || second->second.n_out != n_out) return false;
     auto* q = strata::q_of(stream);
-    if (!(strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa()) || !strata::qwen4_bmg::verify(q->get_device())) return false;
+    static const bool a770_q8p = [] {
+        const char* v = std::getenv("STRATA_A770_Q8_PACKED");
+        return v && v[0] == '1';
+    }();
+    if (!(((strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa()) && strata::qwen4_bmg::verify(q->get_device())) ||
+          (a770_q8p && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist))) return false;
     auto run = [&]<int Columns>() {
         qwen4_packed_launch<Columns, true>(first->second, static_cast<const Q81Block*>(xq), y1, q, second->second, y2);
     };
@@ -5075,7 +5393,11 @@ bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, flo
 
 bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* xq,
                               float* qkv, float* gate, int ncols, void* stream) {
-    const bool enabled = strata::qwen4_bmg::dense_gdn();
+    static const bool a770_q8p = [] {
+        const char* v = std::getenv("STRATA_A770_Q8_PACKED");
+        return v && v[0] == '1';
+    }();
+    const bool enabled = strata::qwen4_bmg::dense_gdn() || a770_q8p;
     if (!enabled || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
     const auto& registry = q8_packed_registry();
     const auto first = registry.find(wqkv), second = registry.find(wgate);
@@ -5084,7 +5406,8 @@ bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* x
     const auto& b = second->second;
     if (a.n_in != 2048 || a.n_out != 8192 || b.n_in != 2048 || b.n_out != 4096) return false;
     auto* q = strata::q_of(stream);
-    if (!strata::qwen4_bmg::dense_gdn() || !strata::qwen4_bmg::verify(q->get_device())) return false;
+    if (!((strata::qwen4_bmg::dense_gdn() && strata::qwen4_bmg::verify(q->get_device())) ||
+          (a770_q8p && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist))) return false;
     const auto run = [&]<int Columns>() {
         // The grid joins at a work-group boundary. Each projection retains
         // the original FP32 order and its own output stride.
@@ -5105,6 +5428,8 @@ bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* x
     return true;
 }
 
+bool a770_q8_esimd_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool a770_q8_esimd_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols, void* stream);
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
@@ -5115,6 +5440,11 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
     if (b60_has_mtp_q8_cache(w1) || b60_has_mtp_q8_cache(w2)) return false;
+    static const bool q8_esimd_pair_on = [] { const char* e = std::getenv("STRATA_A770_Q8_ESIMD"); return e && e[0] == '1'; }();
+    if (q8_esimd_pair_on && a770_q8_esimd_pair(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, strata::q_of(stream))) {
+        launch_check();
+        return true;
+    }
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -5156,6 +5486,10 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         }
     }
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    static const int q8_xmx_min = [] { const char* e = std::getenv("STRATA_A770_Q8_XMX"); return e ? std::atoi(e) : 0; }();
+    if (q8_xmx_min > 0 && ncols >= q8_xmx_min && a770_q8_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    static const bool q8_esimd_on = [] { const char* e = std::getenv("STRATA_A770_Q8_ESIMD"); return e && e[0] == '1'; }();
+    if (q8_esimd_on && a770_q8_esimd_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, strata::q_of(stream))) { launch_check(); return; }
     if (try_wide32<Wide32Q8>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -5257,9 +5591,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             }
             if (b70_q8_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
         }
-        if (ggml_type == 14 && b70_q6k_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 14 && b70_q6k_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            token_ban_apply(y, n_out, ncols, strata::q_of(stream));
+            return;
+        }
     }
-    if (ncols > MAX_NCOLS) {
+    // 9-16 columns in one launch only where a kernel takes them: the planar Q6_K head and the wide Q8_0 kernel
+    const bool whole16 = ncols <= 16 && ((ggml_type == 14 && native_q6_k_is_planar(weights)) ||
+                                         (ggml_type == 8 && wide_32() && !native_q8_0_packed_registered(weights)));
+    if (ncols > MAX_NCOLS && !whole16) {
         const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
         for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS) {
             const int cn = std::min(MAX_NCOLS, ncols - c0);

@@ -10,14 +10,39 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (825)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
-| `STRATA_A770_GR16` | number | Intel Arc | - |
-| `STRATA_A770_Q4K` | on / off | Intel Arc | - |
+| `STRATA_A770_BAN_SKIP` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_BATCH_COMMIT` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_DOWN_ESIMD` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_DRAFT_KEEP` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_DRAFT_TAU` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_GDN16` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_GDN_Q8` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_GR16` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_GR_Q8` | on / off | Intel Arc | - |
+| `STRATA_A770_GU_ESIMD` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_GU_TOK_PACK` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_IQ4NL_ESIMD` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_MIRROR_KEEP` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_MTP_FAST_TOP` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_PIPE_P` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_Q4K` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_Q4_DHEAD` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_Q6H` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_QSA_Q8` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SAM_SKIP_MIN_K` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SAM_SKIP_MTP` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SAM_SKIP_STREAK` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SIDE_ADAPT` | cpu range | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SIDE_LP` | cpu range | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SPEC_CAP` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_STEPPED_LEAN` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_A770_SWIGLU_DOWN_PACK` | on / off | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_AD102_B6_EXTRA` | on / off | NVIDIA and AMD | - |
 | `STRATA_AD102_GDN_COMMIT` | on / off | NVIDIA and AMD | - |
 | `STRATA_AD102_GRAPH_GUARD` | on / off | NVIDIA and AMD | - |
@@ -159,7 +184,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GRID_PAD` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_GR_DOWN_NOSPILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_TG` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
-| `STRATA_GR_FUSED` | on / off | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [README.md](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md) |
+| `STRATA_GR_FUSED` | on / off | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md), [README.md](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md) |
 | `STRATA_GR_Q8_DOWN_MODE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_GR_Q8_UP_COLS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_GR_Q8_UP_MODE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -470,7 +495,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MMVQ_IL_ROWS` | on / off | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
 | `STRATA_MMVQ_KREG` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_WAVE_R` | number | AMD | - |
-| `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md), [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_MOE_SH9` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_MTP_2TIER_VOCAB` | on / off | NVIDIA and AMD | - |
 | `STRATA_MTP_COND_GRAPH` | on / off | NVIDIA | - |
@@ -602,6 +627,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PROMPT_ATTN_IMMA` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PROMPT_ATTN_P2` | number | NVIDIA and AMD | - |
 | `STRATA_PROMPT_ATTN_UNION` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_PROMPT_CACHE_ROOT_SKIP` | number | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_PROMPT_DIRECT` | on / off | NVIDIA and AMD | [QUANTS.md](QUANTS.md) |
 | `STRATA_PW_WITH_BATCH` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [INTEL.md](INTEL.md) |
 | `STRATA_Q2_BITPLANE` | on / off | CPU | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-09-community-rtx-5060-ti-e5-2680-v4/README.md) |
@@ -678,7 +704,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_SCORES_TRANSPOSED` | text | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_SPLIT_MAX_SP` | number | NVIDIA and AMD | - |
-| `STRATA_QSA_TOPK_SCAN` | text | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_QSA_VERIFY_SHARE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_VERIFY_SHARE_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_QSA_WARD_LSA` | text | NVIDIA and AMD | - |
@@ -775,8 +800,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SUFFIX_CONS` | number | NVIDIA and AMD | - |
 | `STRATA_SUFFIX_DIGIT0` | number | NVIDIA and AMD | - |
 | `STRATA_SUFFIX_SHADOW` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_SUFFIX_V2` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_SUFFIX_V3` | on / off | NVIDIA and AMD | - |
+| `STRATA_SUFFIX_V2` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
+| `STRATA_SUFFIX_V3` | on / off | NVIDIA and AMD | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_SYCL_A770_FAST` | on / off | Intel Arc | - |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_EXPERT_VMM` | on / off | Intel Arc | - |
@@ -788,6 +813,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYCL_TLA_ATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_TINY_CACHE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_TOKEN_BAN` | path | Intel Arc | [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_TOPK_512` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_TOPK_MULTI` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_TOPK_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [INTEL.md](INTEL.md) |
@@ -804,7 +830,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_USM_HOST_CHUNK_MIB` | number | Intel Arc | - |
 | `STRATA_VERIFY_ALL_SLOTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_VERIFY_EARLY_PLE_FLAG` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |
-| `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
+| `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
 | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |
 | `STRATA_VERIFY_W8A8` | number | NVIDIA and AMD | - |
 | `STRATA_VHEAD_BITPLANE` | on / off | NVIDIA and AMD | - |
@@ -816,7 +842,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (311)
+## Switches that go back to earlier behaviour (312)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -1078,6 +1104,7 @@ version made it the default.
 | `STRATA_QSA_EARLY_EXIT` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_QSA_FUSE_NR` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_QSA_SPLIT_FUSE_Q8` | on / off | NVIDIA and AMD | v0.2.32 | - |
+| `STRATA_QSA_TOPK_SCAN` | text | Intel Arc | - | [INTEL.md](INTEL.md), [ARC_A770_QWEN4.md](ARC_A770_QWEN4.md) |
 | `STRATA_R9700_Q4` | text | NVIDIA and AMD | v0.2.32 | - |
 | `STRATA_RDNA23_CPU_MOE` | on / off | NVIDIA and AMD | v0.2.29 | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_RDNA23_HC` | on / off | NVIDIA and AMD | v0.2.29 | [AMD_HIP.md](AMD_HIP.md) |

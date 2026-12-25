@@ -25,6 +25,361 @@
  ],
  "settings": [
   {
+   "name": "STRATA_A770_BAN_SKIP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 3816,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:121",
+    "docs/ARC_A770_QWEN4.md:178"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "With STRATA_TOKEN_BAN: 1 skips the banned rows of the output head inside the kernel, 2 launches the allowed rows only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_BATCH_COMMIT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 3240,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
+     "line": 2195,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:174"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Commits the accepted GDN state of all layers in one launch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DOWN_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6749,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:170"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Hand-written Q5_K / Q6_K expert down rows. Needs STRATA_A770_Q4K=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DOWN_ESIMD_FORM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/a770_down_esimd.dp.cpp",
+     "line": 217,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Which product of the Q5_K down rows is fused (0-2).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DOWN_STREAM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/a770_down_esimd.dp.cpp",
+     "line": 218,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:212"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Uncached loads in the hand-written down rows; slower on the A770.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DRAFT_KEEP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 119,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:182"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Leaves computed drafts out of the window when their cumulative probability is below this value. Needs STRATA_A770_DRAFT_TAU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DRAFT_PIPE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2301,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:211"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Always submits the next draft step ahead; slower than STRATA_A770_PIPE_P.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_DRAFT_TAU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 85,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:182"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Ends a draft chain when the product of its probabilities falls below this value. Replaces --spec-min-p.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GDN16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
+     "line": 2422,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:174"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SIMD16 GDN step with 256 registers on Alchemist.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GDN_Q8",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1880,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:174"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "The GDN step writes its 8-bit output itself. Needs STRATA_A770_GDN16=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_A770_GR16",
    "backends": [
     "sycl"
@@ -45,7 +400,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:36",
+    "docs/ARC_A770_QWEN4.md:169"
+   ],
    "first_commit": "94dde6d77e",
    "first_date": "2026-12-21",
    "since": null,
@@ -58,14 +416,32 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_A770_Q4K",
+   "name": "STRATA_A770_GR_Q8",
    "backends": [
     "sycl"
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6643,
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1293,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1444,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1696,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2739,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79,6 +455,528 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "The hyper-connection read writes the 8-bit input image itself. Needs STRATA_GR_FUSED=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GU_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6731,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:170"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Hand-written Q4_K / Q5_K expert gate/up rows. Needs STRATA_A770_Q4K=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GU_ESIMD_MODE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/a770_gu_esimd.dp.cpp",
+     "line": 347,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "How the hand-written gate/up rows load the weights (0-6).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GU_GRF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6726,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "256: the older SIMD16 gate/up kernel with 256 registers.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GU_TOK_PACK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/a770_gu_esimd.dp.cpp",
+     "line": 344,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:171"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Packs the gate/up activations once per token instead of once per expert. Needs STRATA_A770_GU_ESIMD=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_HCQ8_GRF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 4257,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "The STRATA_HC_Q8 kernels with 256 registers on Alchemist.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_HIGH_T_MIN_P",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2415,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Minimum draft probability from the 7th draft on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_IQ4NL_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 7207,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 7408,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:173"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Hand-written IQ4_NL expert rows (an MTP drafter with IQ4_NL experts).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MIRROR_CHECK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9911,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Compares every expert kept by STRATA_A770_MIRROR_KEEP with the file. Slow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MIRROR_KEEP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9907,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9912,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:184"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Experts swapped out of VRAM stay in RAM instead of being read from the file again.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MMVF16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
+     "line": 538,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "SIMD16 BF16 matrix-vector kernel on Alchemist.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MTP_FAST_TOP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1636,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:183"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Draft token and its probability from one kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MTP_KPROF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2236,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Runs the drafter without graphs so its kernels can be timed.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MTP_PROF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2453,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Prints average draft timings every 100 rounds.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_PIPE_P",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2339,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "2.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:183"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Submits the next draft step ahead when the current draft is at least this probable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q4K",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6722,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:36",
+    "docs/ARC_A770_QWEN4.md:169"
+   ],
    "first_commit": "94dde6d77e",
    "first_date": "2026-12-21",
    "since": null,
@@ -87,6 +985,115 @@
    "status": "opt-in",
    "owner": "",
    "note": "Added via consolidated community Qwen4 PR stack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q4_DHEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1004,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1189,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:183"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Q4_0 copy of the draft vocabulary head. Needs --mtp-draft-vocab.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q4_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5207,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Hand-written dense Q4_0 kernel; no gain measured.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q6H",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 3831,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:177"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Kernel of the planar Q6_K output head on Alchemist: 1 fewer live registers, 2 the same with 256 registers, 3 the old kernel with 256 registers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -120,6 +1127,876 @@
    "status": "rollback",
    "owner": "",
    "note": "Added via consolidated community Qwen4 PR stack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q6_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 4015,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:211"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "XMX output head from this window size on; slower in small windows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q8_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5443,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5491,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Hand-written dense Q8_0 kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q8_PACKED",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 3439,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5372,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5397,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Lets Alchemist use the packed Q8_0 kernels. Needs STRATA_Q8_PACKED=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_Q8_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5489,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:210"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "XMX dense Q8_0 kernel from this window size on; slower in small windows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_QSA_Q8",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1432,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2238,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:174"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Attention output gate and its 8-bit conversion in one kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SAM_SKIP_MIN_K",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14654,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:180"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Smallest number of tokens the lookup must offer (default 4).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SAM_SKIP_MTP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14646,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:180"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Skips the neural drafter when the text repeats an earlier passage for at least this many tokens (0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SAM_SKIP_STREAK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14650,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "5",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:180"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Shorter match that is enough after a well accepted lookup window (default 5).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SIDE_ADAPT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 64,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "cpu range",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:132"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "CPUs (for example 13-23) for the thread that swaps experts. Linux only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SIDE_LP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 63,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "cpu range",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:132"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "CPUs (for example 13-23) for parallel log-probability lines. Linux only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SPEC_CAP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2096,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2782,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4761,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:179"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Largest verify window for one request at a time on cards other than the B70 (up to 16; needs a build with STRATA_WINDOW_MAX_T >= 16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_STEPPED_LEAN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2612,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 3731,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:176"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Leaves out GPU waits that STRATA_VERIFY_STEPPED=1 makes redundant. Needs --pcie-frac 0 and STRATA_VERIFY_DEVICE_PLAN=0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_STEP_SPIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 3647,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "1: polls for the end of a segment instead of sleeping; keeps one CPU core busy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_SWIGLU_DOWN_PACK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6769,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:172"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SwiGLU writes the table of the hand-written down rows directly. Needs STRATA_A770_DOWN_ESIMD=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1635,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14394,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:211"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Tree windows for greedy requests; slower overall on the A770.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_B2",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 828,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2103,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "Drafts a second branch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_B2_MAX_P1",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2347,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.80",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE_B2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_B2_MIN_P",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2343,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.12",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE_B2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_B2_STEPS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 2107,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE_B2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_MIN_R",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14398,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_MTP_MIN_P",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14406,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.15",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_ROW_MS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14402,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1.05",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_TREE_TOPK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 14428,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "See STRATA_A770_TREE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_WIDE16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 2860,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "sycl",
+   "note": "The wide dense kernels with 16-lane sub-groups.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -2677,8 +4554,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:681",
-    "docs/INTEL.md:708"
+    "docs/INTEL.md:692",
+    "docs/INTEL.md:718",
+    "docs/ARC_A770_QWEN4.md:175"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -8270,13 +10148,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32179,
+     "line": 32548,
      "backend": "cuda-hip",
      "fn": "value"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13308,
+     "line": 13458,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8290,11 +10168,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:305",
-    "docs/DETAILS.md:374",
     "docs/MULTI_GPU.md:259",
     "docs/OLDER_GPUS.md:271",
     "docs/QUANTS.md:106",
+    "docs/AMD_HIP.md:305",
+    "docs/DETAILS.md:374",
+    "docs/ARC_A770_QWEN4.md:159",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:8",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:96",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:95",
@@ -11946,7 +13825,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:181"
+   ],
    "first_commit": "94dde6d77e",
    "first_date": "2026-12-21",
    "since": null,
@@ -15298,19 +17179,19 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5057,
+     "line": 5094,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1414,
+     "line": 1474,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2418,
+     "line": 2510,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15323,7 +17204,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:175"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -18717,19 +20600,19 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 5674,
+     "line": 5704,
      "backend": "cuda-hip",
      "fn": "set_rdna23_env"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 173,
+     "line": 174,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 4320,
+     "line": 4345,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -18743,8 +20626,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:55",
-    "docs/INTEL.md:710",
+    "docs/INTEL.md:62",
+    "docs/INTEL.md:720",
+    "docs/ARC_A770_QWEN4.md:175",
     "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
    ],
    "first_commit": "d31256b79d",
@@ -44921,6 +46805,18 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/kernels/cuda/kv_q8.dp.cpp",
+     "line": 178,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/kv_q8.dp.cpp",
+     "line": 215,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
      "line": 2440,
      "backend": "sycl",
@@ -44935,7 +46831,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:197"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -54681,13 +56579,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
-     "line": 1651,
+     "line": 1669,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
-     "line": 1675,
+     "line": 1693,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54701,7 +56599,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:540"
+    "docs/INTEL.md:551",
+    "docs/ARC_A770_QWEN4.md:203"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55035,13 +56934,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
-     "line": 2754,
+     "line": 2808,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
-     "line": 2754,
+     "line": 2808,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55055,7 +56954,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:539"
+    "docs/INTEL.md:550",
+    "docs/ARC_A770_QWEN4.md:201"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56286,7 +58186,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 218,
+     "line": 220,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56299,7 +58199,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:175"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -71799,6 +73701,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_CACHE_ROOT_SKIP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 13331,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:188"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Steps over a leading turn of at most this many tokens that the chat template always inserts, so the shared checkpoint covers the real system prompt.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_DIRECT",
    "backends": [
     "cuda-hip"
@@ -79815,19 +81752,25 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 1927,
+     "line": 1855,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2723,
+     "line": 1860,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2656,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
    "parse": "string",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -79835,16 +81778,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:707"
+    "docs/INTEL.md:729",
+    "docs/ARC_A770_QWEN4.md:199"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
-   "since": "v0.2.30",
+   "since": null,
    "last_commit": "825b662d2e",
    "last_date": "2026-12-21",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "sycl",
-   "note": "Opt-in (=1), off by default: parallel sub-group scan QSA top-k cell selection in decode verify windows (engine/sycl/src/kernels/cuda/qsa_select.dp.cpp, #2806).",
+   "note": "On by default since the a770-qwen4-0.2.44 branch (opt-in in v0.2.44). 0 goes back to the serial digit search of the wide top-k; same ids.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -84796,7 +86740,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:181"
+   ],
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
    "since": "v0.2.32",
@@ -95317,7 +97263,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1631"
+    "docs/DETAILS.md:1659",
+    "docs/ARC_A770_QWEN4.md:181"
    ],
    "first_commit": "d9afe62258",
    "first_date": "2026-12-07",
@@ -95351,7 +97298,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:181"
+   ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": "v0.2.32",
@@ -98616,6 +100565,48 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TOKEN_BAN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 4170,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10813,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "path",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:121",
+    "docs/ARC_A770_QWEN4.md:178"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "File of int32 token ids that are never picked (planar Q6_K output head only). a770/make_token_ban.py writes one.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TOPK_512",
    "backends": [
     "cuda-hip"
@@ -101118,31 +103109,31 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6213,
+     "line": 6269,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 8015,
+     "line": 8071,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2031,
+     "line": 2053,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 5615,
+     "line": 5643,
      "backend": "cuda-hip",
      "fn": "set_rdna23_env"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13886,
+     "line": 14005,
      "backend": "cuda-hip",
      "fn": "kqp_env_on"
     },
@@ -101154,19 +103145,19 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1299,
+     "line": 1315,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1949,
+     "line": 1990,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5006,
+     "line": 5061,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -101189,10 +103180,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:106",
-    "docs/INTEL.md:163",
-    "docs/INTEL.md:172",
     "docs/INTEL_ARC.md:151",
+    "docs/INTEL.md:113",
+    "docs/INTEL.md:170",
+    "docs/INTEL.md:179",
+    "docs/ARC_A770_QWEN4.md:36",
+    "docs/ARC_A770_QWEN4.md:176",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:54",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:89"
@@ -101557,79 +103550,79 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1357,
+     "line": 1373,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1425,
+     "line": 1441,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2470,
+     "line": 2563,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3445,
+     "line": 3610,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3461,
+     "line": 3626,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3603,
+     "line": 3813,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 5742,
+     "line": 6127,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1949,
+     "line": 1990,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5005,
+     "line": 5060,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5713,
+     "line": 5768,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5727,
+     "line": 5782,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6196,
+     "line": 6251,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6408,
+     "line": 6463,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -101645,21 +103638,22 @@
    "doc_mentions": [
     "docs/A770_SPEED_SPEC.md:417",
     "docs/A770_SPEED_SPEC.md:548",
-    "docs/INTEL.md:106",
-    "docs/INTEL.md:163",
-    "docs/INTEL.md:173",
-    "docs/INTEL.md:194",
-    "docs/INTEL.md:273",
-    "docs/INTEL.md:275",
-    "docs/INTEL.md:277",
-    "docs/INTEL.md:278",
-    "docs/INTEL.md:321",
-    "docs/INTEL.md:331",
-    "docs/INTEL.md:522",
     "docs/INTEL_ARC.md:63",
     "docs/INTEL_ARC.md:153",
     "docs/INTEL_ARC.md:190",
     "docs/INTEL_ARC.md:193",
+    "docs/INTEL.md:113",
+    "docs/INTEL.md:170",
+    "docs/INTEL.md:180",
+    "docs/INTEL.md:201",
+    "docs/INTEL.md:280",
+    "docs/INTEL.md:282",
+    "docs/INTEL.md:284",
+    "docs/INTEL.md:285",
+    "docs/INTEL.md:330",
+    "docs/INTEL.md:340",
+    "docs/INTEL.md:533",
+    "docs/ARC_A770_QWEN4.md:176",
     "docs/bench-results/2026-10-04-community-2x-arc-pro-b60/README.md:34",
     "docs/bench-results/2026-10-04-community-2x-arc-pro-b60/README.md:66",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
@@ -101811,13 +103805,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 294,
+     "line": 295,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 164,
+     "line": 165,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -101831,7 +103825,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:499",
+    "docs/INTEL.md:508",
+    "docs/ARC_A770_QWEN4.md:175",
     "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
    ],
    "first_commit": "4058aa782b",
@@ -101886,7 +103881,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 257,
+     "line": 258,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -101899,7 +103894,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/ARC_A770_QWEN4.md:36",
+    "docs/ARC_A770_QWEN4.md:176"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",

@@ -30,6 +30,7 @@ namespace strata::kernels {
 // where a templated launcher can name them
 template <int NQ> class qsa_scores_transposed_k;
 class qsa_topk_wide_scan_k;
+class qsa_topk_wide_serial_k;
 namespace {
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
@@ -944,67 +945,31 @@ auto &hist =
             if (w == 0) continue;
             if ((key[j] & hi_mask) == (prefix & hi_mask))
                 dpct::atomic_fetch_add<
-                    sycl::access::address_space::generic_space>(
+                    sycl::access::address_space::local_space>(
                     &hist[warp][(key[j] >> shift) & 255], w);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
 #pragma unroll
             for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
-        if (t == 0) {
-            int cum = above, d = 255;
-#pragma unroll
-            for (; d > 0; --d) {
-                if (cum + hist[0][d] >= width) break;
-                cum += hist[0][d];
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        {
+            const int v = t < 256 ? hist[0][255 - t] : 0;
+            const int ge = sycl::inclusive_scan_over_group(item_ct1.get_group(), v, sycl::plus<int>());
+            const int hit = (t < 255 && (int64_t) above + ge >= width) ? 1 : 0;
+            const int d = sycl::reduce_over_group(item_ct1.get_group(), hit, sycl::plus<int>());
+            if (d <= 254 ? t == 254 - d : t == 0) {
+                s_digit = d;
+                s_above = d <= 254 ? above + ge : above;
             }
-            s_digit = d;
-            s_above = cum;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;
@@ -1050,7 +1015,7 @@ auto &hist =
 // neighbours at a time.  The cells are emitted ascending in the order (warp, row, lane): warp w holds the `per` rows
 // of 32 consecutive blocks from block w * 32 * per.  block_topk_kernel's selection rule (radix threshold, ties to the
 // lowest index): identical ids.
-// SCAN (STRATA_QSA_TOPK_SCAN=1, opt-in): each pass's digit search, which thread 0 ran alone over 256 bins, as one
+// SCAN (default; STRATA_QSA_TOPK_SCAN=0 goes back): each pass's digit search, which thread 0 ran alone over 256 bins, as one
 // work-group scan and one reduce (see below); the same digit and count, so the same ids.
 /*
 DPCT1110: The total declared local variable size in device function
@@ -1103,35 +1068,17 @@ auto &hist =
             if (w == 0) continue;
             const uint32_t k = order_key(sc[b]);
             if ((k & hi_mask) == (prefix & hi_mask)) dpct::atomic_fetch_add<
-                sycl::access::address_space::generic_space>(
+                sycl::access::address_space::local_space>(
                 &hist[warp][(k >> shift) & 255], w);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int sum = 0;
 #pragma unroll
             for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
             hist[0][t] = sum;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         if constexpr (SCAN) {
             // ge(t) = the cells in digits t..255. It does not grow with t, so `above + ge(t) >= width` holds for
             // t = 1..d exactly, d being the digit the serial loop below stops at (0 when it holds for none), and the
@@ -1156,28 +1103,10 @@ auto &hist =
             s_digit = d;
             s_above = cum;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
@@ -1921,6 +1850,10 @@ bool scores_transposed_on() {
         return o;
     }();
     return on;
+}
+bool topk_scan_off() {
+    static const bool off = [] { const char* v = std::getenv("STRATA_QSA_TOPK_SCAN"); return v != nullptr && v[0] == '0'; }();
+    return off;
 }
 bool topk_scan_on() {
     static const bool on = [] {
@@ -2893,6 +2826,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
+    if (topk_scan_off() && (reach > fit || (turing_wide && counted && reach > 22528))) {   // rollback: thread 0 searches the digits alone
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->template parallel_for<qsa_topk_wide_serial_k>(
+            sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) * sycl::range(1, 1, TK_T), sycl::range(1, 1, TK_T)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                block_topk_wide_kernel<false>(scores, steps, max_blocks, cap, ids);
+            });
+        return;
+    }
     if (topk_scan_on() && (reach > fit || (turing_wide && counted && reach > 22528))) {   // opt-in: the same ids
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -2910,20 +2851,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
                 dpct_kernel_name<class block_topk_wide_kernel_5162c4>>(
                 sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) *
                                       sycl::range(1, 1, TK_T),
                                   sycl::range(1, 1, TK_T)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
-                        block_topk_wide_kernel(scores, steps, max_blocks, cap,
-                                               ids);
+                        block_topk_wide_kernel<true>(scores, steps, max_blocks, cap,
+                                                     ids);
                     });
     } else
 #endif

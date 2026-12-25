@@ -33,6 +33,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/vhead_bitplane_sycl.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/spec/ubtree.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/sycl_batch_indirect.hpp"
 
@@ -121,6 +122,9 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                    int32_t* out, std::string& err);
+    bool commit_tree16(const int32_t* path, int n_keep, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -495,7 +499,13 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_commit(dpct::queue_ptr cs, std::string& err);
+    bool capture_commit_tree(std::string& err);
+    bool record_commit_tree(dpct::queue_ptr cs, std::string& err);
     bool record_window(int T, dpct::queue_ptr cs, std::string &err);
+    static constexpr int kTreeCap = strata::spec::TreePlan16::kMaxT;
+    const strata::spec::TreePlan16* active_tree16_ = nullptr;
+    bool tree_rec_ = false;
+    bool has_active_tree() const { return active_tree16_ != nullptr; }
     // STRATA_VERIFY_STEPPED=1 (opt-in; Arc A-series / DG2): DG2 has no usm_atomic_host_allocations, so a running
     // kernel does not see the host's flag stores and the host sees the GPU's ring late (the doorbell wait is most of
     // a window there).  Stepped mode records the window as one graph per segment between host serves and serves each
@@ -507,6 +517,9 @@ private:
     std::vector<dpct::experimental::command_graph_exec_ptr> seg_[strata::kernels::kWindowMaxT + 1];
     std::vector<std::pair<int64_t, int>> seg_at_[strata::kernels::kWindowMaxT + 1];   ///< the (layer, group) after segment i; the last has none
     std::vector<char> seg_kind_[strata::kernels::kWindowMaxT + 1];                    ///< 1: a serve point, 0: a split point
+    std::vector<dpct::experimental::command_graph_exec_ptr> tree_seg_[strata::kernels::kWindowMaxT + 1];
+    std::vector<std::pair<int64_t, int>> tree_seg_at_[strata::kernels::kWindowMaxT + 1];
+    std::vector<char> tree_seg_kind_[strata::kernels::kWindowMaxT + 1];
     bool capture_segments(int T, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -549,7 +562,17 @@ private:
     dpct::experimental::command_graph_exec_ptr exec_nr_[strata::kernels::kWindowMaxT + 1] =
         {}; // #871: the doorbell variant of a stage that is all-resident
             // otherwise
+    dpct::experimental::command_graph_exec_ptr tree_exec_[strata::kernels::kWindowMaxT + 1] = {};
+    dpct::experimental::command_graph_exec_ptr tree_exec_nr_[strata::kernels::kWindowMaxT + 1] = {};
     dpct::experimental::command_graph_exec_ptr commit_exec_ = nullptr;
+    dpct::experimental::command_graph_exec_ptr commit_tree_exec_ = nullptr;
+    int32_t* h_tree_parent_ = nullptr; int32_t* m_tree_parent_ = nullptr;
+    uint32_t* h_tree_anc_ = nullptr;   uint32_t* m_tree_anc_ = nullptr;
+    int32_t* h_tree_commit_ = nullptr; int32_t* m_tree_commit_ = nullptr;
+    int32_t* d_tree_parent_ = nullptr;
+    uint32_t* d_tree_anc_ = nullptr;
+    int32_t* d_tree_commit_ = nullptr;
+    int32_t* step_tree_attn_ = nullptr;
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

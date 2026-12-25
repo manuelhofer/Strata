@@ -12,6 +12,7 @@
 #include "vit_gpu.h"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <oneapi/mkl.hpp>
 
 #include <algorithm>
@@ -174,12 +175,51 @@ void k_softmax_rows(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
     });
 }
 
+// k_softmax_rows with a fixed sub-group size and register count (Arc A-series: 64 floats per lane do not fit 128 registers)
+template <int T, int PER, int SG, int GRF>
+void k_softmax_rows_grf(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * T, T), sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>},
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        uint16_t* s = S + it.get_group(0) * (size_t) ld;
+        const int lid = (int) it.get_local_id(0);
+        float v[PER];
+        float m = -FLT_MAX;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            v[k] = j < n ? f16bits_to_f(s[j]) : -FLT_MAX;
+            m = sycl::fmax(m, v[k]);
+        }
+        m = sycl::reduce_over_group(it.get_group(), m, sycl::maximum<float>());
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            v[k] = j < n ? sycl::exp(v[k] - m) : 0.0f;
+            sum += v[k];
+        }
+        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        const float inv = 1.0f / sum;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            if (j < n) s[j] = f_to_f16bits(v[k] * inv);
+        }
+    });
+}
+
 void softmax_rows(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
     if (n <= 128) k_softmax_rows<64, 2>(q, S, n, ld, rows);
     else if (n <= 512) k_softmax_rows<64, 8>(q, S, n, ld, rows);
     else if (n <= 1024) k_softmax_rows<128, 8>(q, S, n, ld, rows);
     else if (n <= 4096) k_softmax_rows<256, 16>(q, S, n, ld, rows);
-    else k_softmax_rows<256, 64>(q, S, n, ld, rows);
+    else {
+        static const int sm = [] { const char* e = std::getenv("STRATA_VIT_SM"); return e ? std::atoi(e) : 0; }();   // sub-group size mode, 0 = the default kernel
+        if (sm == 1) k_softmax_rows_grf<256, 64, 16, 256>(q, S, n, ld, rows);
+        else if (sm == 2) k_softmax_rows_grf<1024, 16, 16, 128>(q, S, n, ld, rows);
+        else if (sm == 3) k_softmax_rows_grf<512, 32, 16, 256>(q, S, n, ld, rows);
+        else k_softmax_rows<256, 64>(q, S, n, ld, rows);
+    }
 }
 
 // a row too long for registers (more than 16,384 patches): three passes over the row in memory
@@ -392,9 +432,10 @@ struct VitGpuImpl {
         if (ok && !alloc(d_S, sp_elems, err, false)) {
             // no room for the large chunk: the default chunk instead, slower, never an error
             ok = false;
-            if (budget != kScoreElems) {
+            constexpr size_t kSmall = (size_t) 32 << 20;   // also when STRATA_VIT_SCORES asked for more than the card has free
+            if (budget > kSmall) {
                 err.clear();
-                sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(kScoreElems, (size_t) g.heads * Np * 64));
+                sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(kSmall, (size_t) g.heads * Np * 64));
                 ok = alloc(d_S, sp_elems, err, false);
             }
         }

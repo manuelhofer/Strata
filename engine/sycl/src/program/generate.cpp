@@ -24,6 +24,44 @@
 // and the logit dump.
 
 #define DPCT_PROFILING_ENABLED
+#include <atomic>
+#include <system_error>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+// A770: helper threads started by the pinned host thread inherit its one CPU; the host moves them to these CPUs right after the start
+// (host code only, Linux only; the CPU numbers belong to one machine, see lscpu -e)
+struct A770SideCpus {
+    int n = 0;
+    const char* name;
+#if defined(__linux__)
+    cpu_set_t set;
+    A770SideCpus(const char* var, const char* v) : name(var) {
+        CPU_ZERO(&set);
+        int lo = -1, hi = -1;
+        if (v != nullptr && std::sscanf(v, "%d-%d", &lo, &hi) == 2 && lo >= 0 && hi >= lo && hi < CPU_SETSIZE)
+            for (int c = lo; c <= hi; ++c) { CPU_SET(c, &set); ++n; }
+        if (n > 0) std::fprintf(stderr, "strata: %s = %d-%d\n", var, lo, hi);
+        else if (v != nullptr && v[0] != '\0') std::fprintf(stderr, "strata: WARNING: %s=%s is not a range like 8-15; ignored\n", var, v);
+    }
+    void put(std::thread& t) const {
+        if (n <= 0) return;
+        if (pthread_setaffinity_np(t.native_handle(), sizeof set, &set) != 0) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) std::fprintf(stderr, "strata: WARNING: %s: this machine does not have these CPUs; no effect\n", name);
+        }
+    }
+#else
+    A770SideCpus(const char* var, const char*) : name(var) {}
+    void put(std::thread&) const {}
+#endif
+};
+static const A770SideCpus& a770_side_lp() { static const A770SideCpus x("STRATA_A770_SIDE_LP", std::getenv("STRATA_A770_SIDE_LP")); return x; }
+static const A770SideCpus& a770_side_adapt() { static const A770SideCpus x("STRATA_A770_SIDE_ADAPT", std::getenv("STRATA_A770_SIDE_ADAPT")); return x; }
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
@@ -52,6 +90,8 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/gguf_expert_source.hpp"
+#include "strata/core/a770_logprob.hpp"
+namespace strata::core { extern thread_local long long g_file_reads_a770, g_file_read_ns_a770; }   // A770 count, see gguf_expert_source.cpp
 namespace strata::prefill { void set_nonresident_share(double share); }   // SYCL port: prefill.cpp
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/core/pinned.hpp"
@@ -106,6 +146,7 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/ubtree.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -2738,6 +2779,8 @@ int main(int argc, char **argv) try {
         strata::spec::SuffixDrafter::set_draft_copy_default(true);
     }
     const int spec_cap = [] {
+        if (const char* v = std::getenv("STRATA_A770_SPEC_CAP"); v && v[0])
+            return std::clamp(std::atoi(v), 2, std::min(16, strata::kernels::kVerifyMaxT));
         if (const char* v = std::getenv("STRATA_B70_SPEC_CAP"); v && v[0])
             return std::clamp(std::atoi(v), 2, strata::kernels::kVerifyMaxT);
         return 8;
@@ -4712,6 +4755,18 @@ int main(int argc, char **argv) try {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     const bool kqp_b70_slots = !multi_gpu && stages.empty() && strata::kqp_b70::enabled(dpct::get_device(0));
     const int batch_win_cap = kqp_b70_slots ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT;
+    // one request at a time: STRATA_A770_SPEC_CAP (up to 16) also widens the verifier; --batch keeps its 8 rows
+    const int single_win_cap = [&] {
+        if (kqp_b70_slots) return batch_win_cap;
+        if (const char* v = std::getenv("STRATA_A770_SPEC_CAP"); v && v[0])
+            return std::clamp(std::atoi(v), strata::kernels::kVerifyNarrowT, std::min(16, strata::kernels::kVerifyMaxT));
+        return batch_win_cap;
+    }();
+    if (o.serve && o.spec > single_win_cap) {   // a longer window would be refused later and end the engine
+        std::fprintf(stderr, "strata generate: WARNING: --spec %d: this build and card check at most %d tokens at once, so --spec %d "
+                             "(more: STRATA_A770_SPEC_CAP and a build with STRATA_WINDOW_MAX_T >= 16)\n", o.spec, single_win_cap, single_win_cap);
+        o.spec = single_win_cap;
+    }
     if (o.batch != 0) {
         const int cap = kqp_b70_slots ? std::max(strata::kernels::kBatchMaxSlots, batch_win_cap) : batch_win_cap;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
@@ -8843,7 +8898,8 @@ int main(int argc, char **argv) try {
         const bool batch_rot = batch_mtp || batch_sfx_init || o.batch > batch_win_cap;
         if (batch_rot) ver.set_batch_graph_limit(64);   // slot rotation makes many layouts (LRU); 0.1.39 keeps all
         if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
-        const int ver_max_t = batch_rot ? batch_win_cap : std::min(batch_win_cap, std::max(o.spec, o.batch));
+        const int single_t = std::min(single_win_cap, o.spec);
+        const int ver_max_t = std::max(single_t, batch_rot ? batch_win_cap : std::min(batch_win_cap, o.batch));
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
@@ -9839,6 +9895,44 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
+        // A770 (STRATA_A770_MIRROR_KEEP=1): the evicted experts take the mirror buffers the swapped-in ones leave (see
+        // GgufExpertSource::keep_spare). One card, the GGUF source with a mirror and an in-order refill queue only.
+        struct KeepRec { int32_t layer, in, out; uint8_t* buf; };
+        std::vector<KeepRec> keep_recs;
+        std::vector<std::pair<int32_t, int32_t>> keep_lost;          // evicted while no buffer was free: read back beside later swaps
+        std::vector<std::unique_ptr<uint8_t[]>> keep_src;            // file-read sources of queued copies, held until they have landed
+        std::vector<unsigned long long> keep_tab;   // the host copy of mirror_table_d
+        long long keep_n = 0, keep_none = 0, keep_repaired = 0, keep_bad = 0, keep_checked = 0;
+        const bool keep_on = [&] {
+            const char* e = std::getenv("STRATA_A770_MIRROR_KEEP");
+            return e != nullptr && e[0] == '1' && srcp == &gguf_src && gguf_src.mirrored_bytes() > 0 && !multi_gpu &&
+                   stages.empty() && !o.pipeline_windows && adapt_stream->is_in_order() && gguf_src.keep_possible();
+        }();
+        const bool keep_check = [] { const char* e = std::getenv("STRATA_A770_MIRROR_CHECK"); return e != nullptr && e[0] == '1'; }();
+        if (std::getenv("STRATA_A770_MIRROR_KEEP") != nullptr)
+            std::fprintf(stderr, "strata serve: A770 mirror keep %s%s\n", keep_on ? "on" : "OFF (not applicable)", keep_check ? ", checking every byte" : "");
+        auto keep_land = [&]() {   // between windows, the swaps have landed: buffers change owners, then the card's table
+            if (keep_recs.empty()) { keep_src.clear(); return; }
+            for (const KeepRec& k : keep_recs) {
+                gguf_src.keep_commit(k.layer, k.in, k.out, k.buf);
+                if (k.buf == nullptr) { ++keep_none; keep_lost.emplace_back(k.layer, k.out); }
+                else if (k.in >= 0) ++keep_n;
+                else ++keep_repaired;
+                if (keep_check && k.buf != nullptr) {
+                    ++keep_checked;
+                    if (!gguf_src.keep_verify(k.layer, k.out)) { ++keep_bad; std::fprintf(stderr, "strata serve: MIRROR CHECK FAILED layer %d expert %d\n", k.layer, k.out); }
+                }
+            }
+            keep_recs.clear();
+            keep_src.clear();   // the swapped-in experts have landed: their private sources can go
+            if (mirror_table_d != nullptr) {
+                keep_tab.assign((size_t) (g.n_layers * g.n_expert), 0ull);
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (gguf_src.pinned(l, e)) keep_tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) gguf_src.device_alias(l, e);
+                dpct::get_in_order_queue().memcpy(mirror_table_d, keep_tab.data(), keep_tab.size() * sizeof(unsigned long long)).wait();
+            }
+        };
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
@@ -9864,6 +9958,7 @@ int main(int argc, char **argv) try {
             }
             pending.clear();
             pending_age = 0;
+            keep_land();
             res_upload();
         }
         catch (sycl::exception const &exc) {
@@ -10012,6 +10107,14 @@ int main(int argc, char **argv) try {
                 const Swap& s = swaps[si];
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                if (keep_on && slot >= 0) {   // the evicted expert goes back to RAM first: the refill queue is in order
+                    // `out` held in RAM already (the prompt loan's experts): nothing to copy, and `in` keeps its buffer
+                    const bool out_held = gguf_src.pinned(s.layer, s.out);
+                    uint8_t* spare = out_held ? nullptr : gguf_src.keep_spare(s.layer);
+                    if (spare != nullptr)
+                        adapt_stream->memcpy(spare, xcache.device_slot(slot), (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                    if (!out_held) keep_recs.push_back({s.layer, s.in, s.out, spare});
+                }
 #if defined(STRATA_HAVE_Q4S)
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
@@ -10034,13 +10137,23 @@ int main(int argc, char **argv) try {
                     pending.emplace_back((int32_t) in, slot);
                     continue;
                 }
-                const uint8_t* b = srcp->blob(s.layer, s.in);
+                const uint8_t* b = nullptr;
+                if (keep_on && !gguf_src.pinned(s.layer, s.in)) {   // not from blob()'s ring: a later read may reuse that buffer before the queued copy has read it
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    keep_src.emplace_back(new uint8_t[nb]);
+                    if (gguf_src.read_into(s.layer, s.in, keep_src.back().get(), nb)) b = keep_src.back().get();
+                } else b = srcp->blob(s.layer, s.in);
                 if (dma_mode != 0 && slot >= 0 && b != nullptr) {
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back(eb);
 #else
-                const uint8_t* b = srcp->blob(s.layer, s.in);
+                const uint8_t* b = nullptr;
+                if (keep_on && !gguf_src.pinned(s.layer, s.in)) {   // not from blob()'s ring: a later read may reuse that buffer before the queued copy has read it
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    keep_src.emplace_back(new uint8_t[nb]);
+                    if (gguf_src.read_into(s.layer, s.in, keep_src.back().get(), nb)) b = keep_src.back().get();
+                } else b = srcp->blob(s.layer, s.in);
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
@@ -10114,6 +10227,21 @@ int main(int argc, char **argv) try {
                 return false;
             }
             if (!swaps.empty()) dpct::sync_barrier(adapt_ev, adapt_stream);
+            if (keep_on && !swaps.empty() && !keep_lost.empty()) {   // a few lost experts per round, beside the commit and the draft (at most 2 ms)
+                const Clock::time_point k0 = Clock::now();
+                while (!keep_lost.empty() && std::chrono::duration<double, std::milli>(Clock::now() - k0).count() < 2.0) {
+                    const auto [kl, ke] = keep_lost.back();
+                    keep_lost.pop_back();
+                    if (host_res[(size_t) kl * g.n_expert + ke] >= 0 || gguf_src.pinned(kl, ke)) continue;   // on the card again, or held
+                    bool busy = false;   // on its way to the card in this round
+                    for (const Swap& w : swaps) busy = busy || (w.layer == kl && w.in == ke);
+                    if (busy) continue;
+                    uint8_t* buf = gguf_src.keep_spare(kl);
+                    if (buf == nullptr) { keep_lost.insert(keep_lost.begin(), {kl, ke}); break; }
+                    if (!gguf_src.read_into(kl, ke, buf, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(kl))) return false;
+                    keep_recs.push_back({kl, -1, ke, buf});
+                }
+            }
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
@@ -10682,6 +10810,13 @@ int main(int argc, char **argv) try {
                     }
                 }).detach();
         }
+        if (const char* v = std::getenv("STRATA_TOKEN_BAN"); v != nullptr && v[0] != '\0' && !strata::kernels::native_token_ban_active())
+            std::fprintf(stderr, "strata serve: WARNING: STRATA_TOKEN_BAN has no effect here: no readable list, or the output head is not a planar Q6_K matrix\n");
+        if (use_mtp) {
+            const auto set = [](const char* n) { const char* v = std::getenv(n); return v != nullptr && v[0] != '\0' && std::atof(v) > 0.0; };
+            if (set("STRATA_A770_DRAFT_TAU")) std::fprintf(stderr, "strata serve: STRATA_A770_DRAFT_TAU is on: --spec-min-p no longer ends a draft chain\n");
+            else if (set("STRATA_A770_DRAFT_KEEP")) std::fprintf(stderr, "strata serve: WARNING: STRATA_A770_DRAFT_KEEP does nothing without STRATA_A770_DRAFT_TAU\n");
+        }
         strata::uc_probe("ready");
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
@@ -10689,9 +10824,7 @@ int main(int argc, char **argv) try {
         int64_t rounds = 0;
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
-        if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
-        // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
-        else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+        if (use_mtp) mtp.set_max_drafts(S_mtp - 1);   // always: the draft arrays below hold S entries
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -13188,13 +13321,30 @@ int main(int argc, char **argv) try {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
+            // STRATA_PROMPT_CACHE_ROOT_SKIP=N (opt-in; unset or 0 = as before): a template that always opens with a
+            // short turn of its own (Qwen4: "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n") puts
+            // the first turn boundary in FRONT of the client's system prompt, so the root was never found for a
+            // client that sends a long system prompt but no tools.  One such leading turn of at most N tokens is
+            // stepped over, and only when the turn after it has the same role token (a second system turn): the
+            // root then lands at the end of the client's system prompt.
+            static const int64_t root_skip = [] {
+                const char* e = std::getenv("STRATA_PROMPT_CACHE_ROOT_SKIP");
+                return e != nullptr ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 0;
+            }();
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
+                bool skipped = false;
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        if (!skipped && root_skip > 0 && i <= root_skip && ids[0] == o.turn_token &&
+                            ids[(size_t) i + 1] == ids[1]) {
+                            skipped = true;
+                            continue;
+                        }
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -13316,6 +13466,7 @@ int main(int argc, char **argv) try {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            const long long fr0 = strata::core::g_file_reads_a770, fn0 = strata::core::g_file_read_ns_a770;
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             int64_t dec_windows = 0, dec_T = 0;
             // STRATA_FOLLOW=<file> (test path, off by default): this request decodes the token ids in <file> (whitespace
@@ -14239,6 +14390,270 @@ int main(int argc, char **argv) try {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 return true;
             };
+            static const bool a770_tree_env = [] {
+                const char* v = std::getenv("STRATA_A770_TREE");
+                return v && v[0] == '1';
+            }();
+            static const float a770_tree_min_r = [] {
+                const char* v = std::getenv("STRATA_A770_TREE_MIN_R");
+                return (v && v[0]) ? std::clamp((float) std::atof(v), 0.0f, 0.9f) : 0.0f;
+            }();
+            static const float a770_tree_row_ms = [] {
+                const char* v = std::getenv("STRATA_A770_TREE_ROW_MS");
+                return (v && v[0]) ? std::clamp((float) std::atof(v), 0.2f, 5.0f) : 1.05f;
+            }();
+            static const float a770_tree_mtp_min_p = [] {
+                const char* v = std::getenv("STRATA_A770_TREE_MTP_MIN_P");
+                return (v && v[0]) ? std::clamp((float) std::atof(v), 0.0f, 0.95f) : 0.15f;
+            }();
+            const bool srv_mtp_tree = a770_tree_env && draft_on && !use_df2 && !multi_gpu && stages.empty() &&
+                                      hist_n == 0 && req_logprobs < 0 && fol.empty() && !mtp.coupled() &&
+                                      req_sp.greedy;   // a sampled row's random number belongs to its position, which a branch changes
+            strata::spec::TreePlan16 srv_tree16{};
+            bool srv_have_tree = false;
+            int64_t tr_tree_rounds = 0, tr_tree_branch_hits = 0, tr_tree_extra_toks = 0;
+            auto build_a770_mtp_tree = [&](int32_t root_tok, int n_steps, const int32_t* t4, const float* p4,
+                                           int b2_steps = 0, const int32_t* b2_t4 = nullptr, const float* b2_p4 = nullptr) {
+                constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+                constexpr int kPoolMax = 96;
+                struct Cand { int32_t tok; int src_par; int depth; float reach; };
+                Cand pool[kPoolMax];
+                int n_pool = 0;
+                pool[n_pool++] = {root_tok, -1, 0, 1.0f};
+                int cur_par = 0;
+                float cur_r = 1.0f;
+                int b2_par = -1;
+                float b2_r = 0.0f;
+                static const int a770_tree_topk = [] {
+                    const char* v = std::getenv("STRATA_A770_TREE_TOPK");
+                    return (v && v[0]) ? std::clamp(std::atoi(v), 1, 4) : 4;
+                }();
+                for (int j = 0; j < n_steps && cur_par >= 0; ++j) {
+                    int next_par = -1;
+                    float next_r = 0.0f;
+                    const int k_lim = (j == 0 && b2_steps > 0) ? std::max(2, a770_tree_topk) : a770_tree_topk;
+                    for (int k = 0; k < k_lim; ++k) {
+                        const int32_t tk = t4[j * 4 + k];
+                        const float pk = std::clamp(p4[j * 4 + k], 0.0f, 1.0f);
+                        const float rk = std::clamp(cur_r * pk, 0.0f, 0.995f);
+                        if (rk <= 1e-4f) continue;
+                        int dup = -1;
+                        for (int i = 1; i < n_pool; ++i)
+                            if (pool[i].src_par == cur_par && pool[i].tok == tk) { dup = i; break; }
+                        int node_idx = dup;
+                        if (dup >= 0) {
+                            if (rk > pool[dup].reach) pool[dup].reach = rk;
+                        } else if (n_pool < kPoolMax) {
+                            node_idx = n_pool++;
+                            pool[node_idx] = {tk, cur_par, pool[cur_par].depth + 1, rk};
+                        }
+                        if (node_idx >= 0) {
+                            if (k == 0) { next_par = node_idx; next_r = pool[node_idx].reach; }
+                            if (j == 0 && k == 1) { b2_par = node_idx; b2_r = pool[node_idx].reach; }
+                        }
+                    }
+                    cur_par = next_par;
+                    cur_r = next_r;
+                }
+                if (b2_steps > 0 && b2_t4 != nullptr && b2_p4 != nullptr && b2_par >= 0 && b2_r > 1e-4f) {
+                    int p2 = b2_par;
+                    float r2 = b2_r;
+                    for (int j = 1; j <= b2_steps && p2 >= 0; ++j) {
+                        int next_p2 = -1;
+                        float next_r2 = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const int32_t tk = b2_t4[j * 4 + k];
+                            const float pk = std::clamp(b2_p4[j * 4 + k], 0.0f, 1.0f);
+                            const float rk = std::clamp(r2 * pk, 0.0f, 0.995f);
+                            if (rk <= 1e-4f) continue;
+                            int dup = -1;
+                            for (int i = 1; i < n_pool; ++i)
+                                if (pool[i].src_par == p2 && pool[i].tok == tk) { dup = i; break; }
+                            int node_idx = dup;
+                            if (dup >= 0) {
+                                if (rk > pool[dup].reach) pool[dup].reach = rk;
+                            } else if (n_pool < kPoolMax) {
+                                node_idx = n_pool++;
+                                pool[node_idx] = {tk, p2, pool[p2].depth + 1, rk};
+                            }
+                            if (k == 0 && node_idx >= 0) { next_p2 = node_idx; next_r2 = pool[node_idx].reach; }
+                        }
+                        p2 = next_p2;
+                        r2 = next_r2;
+                    }
+                }
+                int map_out[kPoolMax];
+                for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+                srv_tree16 = {};
+                srv_tree16.tok[0] = root_tok; srv_tree16.parent[0] = -1;
+                srv_tree16.depth[0] = 0; srv_tree16.anc_mask[0] = 0u; srv_tree16.reach[0] = 1.0f;
+                map_out[0] = 0;
+                int cnt = 1;
+                while (cnt < kMaxT) {
+                    int best = -1; float best_r = 0.0f;
+                    for (int i = 1; i < n_pool; ++i) {
+                        if (map_out[i] >= 0 || pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+                        if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+                    }
+                    if (best < 0 || best_r <= 1e-4f) break;
+                    const int pout = map_out[pool[best].src_par];
+                    srv_tree16.tok[cnt] = pool[best].tok;
+                    srv_tree16.parent[cnt] = pout;
+                    srv_tree16.depth[cnt] = srv_tree16.depth[pout] + 1;
+                    srv_tree16.anc_mask[cnt] = srv_tree16.anc_mask[pout] | (1u << pout);
+                    srv_tree16.reach[cnt] = best_r;
+                    map_out[best] = cnt;
+                    ++cnt;
+                }
+                srv_tree16.T = cnt;
+                srv_have_tree = (cnt >= 2);
+            };
+            auto graft_sam_into_tree = [&](const strata::spec::SamProposal& sp) {
+                if (sp.n_branches <= 0 || sp.match_len < 3 || srv_tree16.T < 1) return;
+                constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+                constexpr int kPoolMax = 96;
+                struct Cand { int32_t tok; int src_par; int depth; float reach; };
+                Cand pool[kPoolMax];
+                int n_pool = 0;
+                for (int u = 0; u < srv_tree16.T && n_pool < kMaxT; ++u)
+                    pool[n_pool++] = {srv_tree16.tok[u], srv_tree16.parent[u], srv_tree16.depth[u], srv_tree16.reach[u]};
+                for (int b = 0; b < sp.n_branches; ++b) {
+                    const auto& br = sp.branches[b];
+                    if (br.cont_len <= 0) continue;
+                    float r = strata::spec::sam_calibrate_first_prob(
+                        sp.match_len, br.count, sp.occ_count, sp.hist_len, br.last_pos, b == 0);
+                    int cur_p = 0;
+                    const int lim = std::min<int>(br.cont_len, 12);
+                    for (int i = 0; i < lim && n_pool < kPoolMax && r > 0.05f; ++i) {
+                        if (i > 0) r *= std::clamp(br.step_prob[i], 0.1f, 0.99f);
+                        int dup = -1;
+                        for (int j = 1; j < n_pool; ++j)
+                            if (pool[j].src_par == cur_p && pool[j].tok == br.cont_toks[i]) { dup = j; break; }
+                        if (dup >= 0) {
+                            pool[dup].reach = std::min(0.995f, std::max(pool[dup].reach, r));
+                            cur_p = dup;
+                        } else {
+                            const int idx = n_pool++;
+                            pool[idx] = {br.cont_toks[i], cur_p, pool[cur_p].depth + 1, r};
+                            cur_p = idx;
+                        }
+                    }
+                }
+                int map_out[kPoolMax];
+                for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+                strata::spec::TreePlan16 out{};
+                out.tok[0] = pool[0].tok; out.parent[0] = -1; out.depth[0] = 0; out.anc_mask[0] = 0u; out.reach[0] = 1.0f;
+                map_out[0] = 0;
+                int cnt = 1;
+                while (cnt < kMaxT) {
+                    int best = -1; float best_r = 0.0f;
+                    for (int i = 1; i < n_pool; ++i) {
+                        if (map_out[i] >= 0 || pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+                        if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+                    }
+                    if (best < 0 || best_r <= 1e-4f) break;
+                    const int pout = map_out[pool[best].src_par];
+                    out.tok[cnt] = pool[best].tok; out.parent[cnt] = pout;
+                    out.depth[cnt] = out.depth[pout] + 1;
+                    out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+                    out.reach[cnt] = best_r;
+                    map_out[best] = cnt;
+                    ++cnt;
+                }
+                out.T = cnt;
+                srv_tree16 = out;
+                srv_have_tree = (cnt >= 2);
+            };
+            auto graft_sfx_into_tree = [&](const int32_t* stoks, int sk, int sml) {
+                if (sk < 2 || sml < 3 || srv_tree16.T < 1) return;
+                constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+                constexpr int kPoolMax = 64;
+                struct Cand { int32_t tok; int src_par; int depth; float reach; };
+                Cand pool[kPoolMax];
+                int n_pool = 0;
+                for (int u = 0; u < srv_tree16.T && n_pool < kMaxT; ++u)
+                    pool[n_pool++] = {srv_tree16.tok[u], srv_tree16.parent[u], srv_tree16.depth[u], srv_tree16.reach[u]};
+                int cur_p = 0;
+                float r = (sml >= 6) ? 0.92f : ((sml >= 4) ? 0.78f : 0.60f);
+                const float step_decay = (sml >= 6) ? 0.90f : 0.80f;
+                const int lim = std::min(sk, 12);
+                for (int i = 0; i < lim && n_pool < kPoolMax; ++i) {
+                    int dup = -1;
+                    for (int j = 1; j < n_pool; ++j)
+                        if (pool[j].src_par == cur_p && pool[j].tok == stoks[i]) { dup = j; break; }
+                    if (dup >= 0) {
+                        pool[dup].reach = std::min(0.995f, std::max(pool[dup].reach, r));
+                        cur_p = dup;
+                    } else {
+                        const int idx = n_pool++;
+                        pool[idx] = {stoks[i], cur_p, pool[cur_p].depth + 1, r};
+                        cur_p = idx;
+                    }
+                    r *= step_decay;
+                }
+                int map_out[kPoolMax];
+                for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+                strata::spec::TreePlan16 out{};
+                out.tok[0] = pool[0].tok; out.parent[0] = -1; out.depth[0] = 0; out.anc_mask[0] = 0u; out.reach[0] = 1.0f;
+                map_out[0] = 0;
+                int cnt = 1;
+                while (cnt < kMaxT) {
+                    int best = -1; float best_r = 0.0f;
+                    for (int i = 1; i < n_pool; ++i) {
+                        if (map_out[i] >= 0 || pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+                        if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+                    }
+                    if (best < 0 || best_r <= 1e-4f) break;
+                    const int pout = map_out[pool[best].src_par];
+                    out.tok[cnt] = pool[best].tok; out.parent[cnt] = pout;
+                    out.depth[cnt] = out.depth[pout] + 1;
+                    out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+                    out.reach[cnt] = best_r;
+                    map_out[best] = cnt;
+                    ++cnt;
+                }
+                out.T = cnt;
+                srv_tree16 = out;
+                srv_have_tree = (cnt >= 2);
+            };
+            auto choose_a770_tree_T = [&](const strata::spec::TreePlan16& plan, int cap) -> int {
+                const int lim = std::min({cap, plan.T, (int) strata::spec::TreePlan16::kMaxT});
+                if (lim <= 1) return std::max(1, lim);
+                if (a770_tree_min_r > 0.0f) {
+                    int keep = 1;
+                    while (keep < lim && plan.reach[keep] >= a770_tree_min_r) ++keep;
+                    return keep;
+                }
+                // Renewal-reward argmax E[tok(T)] / ms_est(T) calibrated to Arc A770 window curve
+                double best_rate = 1.0 / 24.5;
+                int best_T = 1;
+                double ec = 1.0;
+                for (int t = 2; t <= lim; ++t) {
+                    const double r = std::clamp((double) plan.reach[t - 1], 0.0, 1.0);
+                    if (r <= 1e-4) break;
+                    ec += r;
+                    const double est_ms = 24.5 + (double) std::min(t - 1, 7) * (double) a770_tree_row_ms
+                                        + (double) std::max(0, t - 8) * (double) (a770_tree_row_ms * 1.45f);
+                    const double rate = ec / est_ms;
+                    if (rate > best_rate) { best_rate = rate; best_T = t; }
+                }
+                return best_T;
+            };
+            bool mtp_skipped_sfx = false;
+            bool last_sam_good = false;
+            int mtp_skipped_T = 0, mtp_skipped_match = 0;
+            static const int a770_sam_skip_min_m = [] {
+                const char* v = std::getenv("STRATA_A770_SAM_SKIP_MTP");
+                return (v && v[0]) ? std::atoi(v) : 0;
+            }();
+            static const int a770_sam_skip_streak_m = [] {
+                const char* v = std::getenv("STRATA_A770_SAM_SKIP_STREAK");
+                return (v && v[0]) ? std::max(3, std::atoi(v)) : 5;
+            }();
+            static const int a770_sam_skip_min_k = [] {
+                const char* v = std::getenv("STRATA_A770_SAM_SKIP_MIN_K");
+                return (v && v[0]) ? std::max(1, std::atoi(v)) : 4;
+            }();
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
@@ -14270,7 +14685,12 @@ int main(int argc, char **argv) try {
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
                 int sfx_match = 0;
-                if (o.suffix_draft > 0 && !first_window) {
+                if (mtp_skipped_sfx) {
+                    mtp_skipped_sfx = false;
+                    T = mtp_skipped_T;
+                    from_sfx = true;
+                    sfx_match = mtp_skipped_match;
+                } else if (o.suffix_draft > 0 && !first_window) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && (!draft_on || sbuf[0] == drafts[0])) {
@@ -14297,14 +14717,42 @@ int main(int argc, char **argv) try {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
-                const int T_mtp = T;
+                int T_mtp = T;
                 T += chain_n;
+                bool srv_round_tree = false;
+                if (srv_mtp_tree && srv_have_tree && !first_window && !from_sfx && chain_n == 0 && srv_tree16.tok[0] == x) {
+                    if (o.suffix_draft > 0) {
+                        if (sfx.sam_mode()) {
+                            strata::spec::SamProposal sp{};
+                            if (sfx.propose_sam(std::min(S - 1, 12), sp)) graft_sam_into_tree(sp);
+                        } else {
+                            const int ks = sfx.propose(std::min(S - 1, 12), sbuf.data());
+                            if (ks >= 2) graft_sfx_into_tree(sbuf.data(), ks, sfx.last_match());
+                        }
+                    }
+                    const int room_tree = (int) std::min<int64_t>(std::min<int>(S, 16), o.max_context - p);
+                    const int T_tree = choose_a770_tree_T(srv_tree16, room_tree);
+                    if (T_tree >= 2 && !srv_tree16.is_linear_prefix(T_tree)) {
+                        T = T_tree;
+                        srv_round_tree = true;
+                    } else if (T_tree >= 2) {
+                        T = T_mtp = std::min(T_tree, (int) drafts.size() + 1);
+                        for (int i = 1; i < T_tree && (size_t) (i - 1) < drafts.size(); ++i) {
+                            drafts[(size_t) (i - 1)] = srv_tree16.tok[i];
+                            dprob[(size_t) (i - 1)] = srv_tree16.reach[i];
+                        }
+                    }
+                }
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
                 window[0] = x;
-                for (int i = 1; i < T_mtp; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                if (srv_round_tree) {
+                    for (int i = 1; i < T; ++i) window[(size_t) i] = srv_tree16.tok[i];
+                } else {
+                    for (int i = 1; i < T_mtp && i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
+                    for (int i = 0; i < chain_n && (T_mtp + i) < T; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -14343,7 +14791,10 @@ int main(int argc, char **argv) try {
                 strata::workload_trace::set_context(p, T, -1);
                 strata::workload_trace::Scope verify_trace("decode.verify", nullptr, T);
                 const Clock::time_point tw0 = Clock::now();
-                if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                const bool run_ok = srv_round_tree
+                    ? ver.run_tree16(T, srv_tree16, p, win_pool_fn, win_pool_user, outv.data(), err)
+                    : ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err);
+                if (!run_ok || drive.d.failed) {
                     const char* msg = drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str();
                     std::printf("ERR %s\n", msg);
                     if (strata::device_is_lost() || strata::is_device_lost(err)) device_lost_exit(1);
@@ -14358,7 +14809,22 @@ int main(int argc, char **argv) try {
                     }
                 }
                 int a = 0;
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                int32_t srv_tree_path[strata::spec::TreePlan16::kMaxT] = {};
+                if (srv_round_tree) {
+                    int32_t srv_tree_emitted[strata::spec::TreePlan16::kMaxT] = {};
+                    a = strata::spec::walk_tree16_greedy(srv_tree16, T, outv.data(), srv_tree_path, srv_tree_emitted);
+                    ++tr_tree_rounds;
+                    if (a > 0 && srv_tree_path[a] != a) {
+                        ++tr_tree_branch_hits;
+                        tr_tree_extra_toks += a;
+                    }
+                    for (int i = 0; i <= a; ++i) {
+                        outv[(size_t) i] = srv_tree_emitted[i];
+                        window[(size_t) i] = srv_tree16.tok[srv_tree_path[i]];
+                    }
+                } else {
+                    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                }
                 if (!fol.empty() && fol_lp != nullptr && !ver.window_logprobs(fol_tgt, a + 1, produced_n, -1, fol_lp, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
@@ -14377,10 +14843,13 @@ int main(int argc, char **argv) try {
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
                     auto usnap = snapshot_usage();
                     if (sycl_mirror_adapt()) adapt_ok = adapt(usnap);
-                    else adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                    else { adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); }); a770_side_adapt().put(adapt_thr); }
                 }
                 if (sycl_mirror_adapt() && !adapt_ok) { std::printf("ERR SYCL mirror adaptive exchange failed\n"); return 1; }
-                if (!ver.commit(a + 1, err)) {
+                const bool commit_ok = srv_round_tree
+                    ? ver.commit_tree16(srv_tree_path, a + 1, err)
+                    : ver.commit(a + 1, err);
+                if (!commit_ok) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     if (strata::device_is_lost() || strata::is_device_lost(err)) device_lost_exit(1);
@@ -14433,33 +14902,72 @@ int main(int argc, char **argv) try {
                 draft_accepted += a;
                 first_window = false;
                 bool eos = false;
+                std::vector<std::string> a770_lp_txt;   // the LP lines of this window, one thread per row (same functions and text as the serial path below)
+                if (a770_side_lp().n > 0 && req_logprobs >= 0 && a >= 1 && a < 16) {
+                    static float* rows = nullptr;
+                    static bool tried = false;
+                    const size_t rn = (size_t) ver.vocab();
+                    if (!tried) {
+                        tried = true;
+                        try { rows = sycl::malloc_host<float>(rn * 16, dpct::get_in_order_queue()); } catch (sycl::exception const&) { rows = nullptr; }
+                    }
+                    bool got = rows != nullptr;
+                    for (int i = 0; got && i <= a; ++i) got = ver.copy_logits(i, rows + (size_t) i * rn);
+                    if (got) {
+                        std::vector<std::string> txt((size_t) a + 1);
+                        auto one = [&](int i) {
+                            const float* r = rows + (size_t) i * rn;
+                            const double lse = strata::core::a770_logsumexp(r, rn);
+                            char b[64];
+                            std::string& t = txt[(size_t) i];
+                            std::snprintf(b, sizeof b, "LP %.6f", (double) r[(size_t) outv[(size_t) i]] - lse); t = b;
+                            if (!req_allowed.empty()) {
+                                for (const int32_t id : req_allowed) {
+                                    if (id == outv[(size_t) i] || id < 0 || (size_t) id >= rn) continue;
+                                    std::snprintf(b, sizeof b, " %d:%.6f", (int) id, (double) r[(size_t) id] - lse); t += b;
+                                }
+                            } else if (req_logprobs > 0) {
+                                int32_t top[20];
+                                strata::core::a770_top_k(r, rn, req_logprobs, top);
+                                for (int j = 0; j < req_logprobs; ++j) { std::snprintf(b, sizeof b, " %d:%.6f", top[j], (double) r[(size_t) top[j]] - lse); t += b; }
+                            }
+                        };
+                        std::vector<std::thread> th;
+                        int next = 1;
+                        try { for (; next <= a; ++next) { th.emplace_back(one, next); a770_side_lp().put(th.back()); } } catch (std::system_error const&) {}
+                        one(0);
+                        for (std::thread& x : th) x.join();
+                        for (; next <= a; ++next) one(next);   // no thread left: here
+                        a770_lp_txt.swap(txt);
+                    }
+                }
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
-                    if (req_logprobs >= 0) {   // row i of this window's head logits is the distribution token i came from
-                        static std::vector<float> lrow;
-                        static std::vector<int32_t> lord;
-                        lrow.resize((size_t) ver.vocab());
-                        if (!ver.copy_logits(i, lrow.data())) {
+                    if (!a770_lp_txt.empty()) std::printf("%s\n", a770_lp_txt[(size_t) i].c_str());
+                    else if (req_logprobs >= 0) {   // row i of this window's head logits is the distribution token i came from
+                        // a pinned row (an unpinned target makes the driver stage the 1 MB copy), kept for the process
+                        static std::vector<float> lrow_heap;
+                        static float* lrow = nullptr;
+                        const size_t lrow_n = (size_t) ver.vocab();
+                        if (lrow == nullptr) {
+                            try { lrow = sycl::malloc_host<float>(lrow_n, dpct::get_in_order_queue()); } catch (sycl::exception const&) { lrow = nullptr; }
+                            if (lrow == nullptr) { lrow_heap.resize(lrow_n); lrow = lrow_heap.data(); }
+                        }
+                        if (!ver.copy_logits(i, lrow)) {
                             std::printf("LP nan\n");
                         } else {
-                            float mx = -INFINITY;
-                            for (const float v : lrow) mx = std::max(mx, v);
-                            double se = 0.0;
-                            for (const float v : lrow) se += std::exp((double) v - mx);
-                            const double lse = (double) mx + std::log(se);
+                            const double lse = strata::core::a770_logsumexp(lrow, lrow_n);
                             std::printf("LP %.6f", (double) lrow[(size_t) outv[(size_t) i]] - lse);
                             if (!req_allowed.empty()) {
                                 // only the ids the caller named (never the chosen one, which the head carries, and never an id
                                 // past the engine's own vocabulary); the server renormalises over them
                                 for (const int32_t id : req_allowed) {
-                                    if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow.size()) continue;
+                                    if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow_n) continue;
                                     std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
                                 }
                             } else if (req_logprobs > 0) {
-                                lord.resize(lrow.size());
-                                for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
-                                std::partial_sort(lord.begin(), lord.begin() + req_logprobs, lord.end(),
-                                                  [&](int32_t x1, int32_t x2) { return lrow[(size_t) x1] > lrow[(size_t) x2]; });
+                                int32_t lord[20];
+                                strata::core::a770_top_k(lrow, lrow_n, req_logprobs, lord);
                                 for (int j = 0; j < req_logprobs; ++j)
                                     std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
                             }
@@ -14489,8 +14997,55 @@ int main(int argc, char **argv) try {
                     static const bool ctx_timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                     if (ctx_timing) std::fprintf(stderr, "strata serve: DFlash2: the request-end context update (%d rows) took %.1f ms\n", a + 1, std::chrono::duration<double, std::milli>(Clock::now() - tctx).count());
                 }
+                auto draft_mtp_round = [&]() -> bool {
+                    if (from_sfx && T >= 2) {
+                        last_sam_good = (a * 4 >= (T - 1) * 3);
+                    } else if (!from_sfx) {
+                        last_sam_good = false;
+                    }
+                    if (a770_sam_skip_min_m > 0 && sfx_on && !srv_mtp_tree && !mtp.coupled() && !multi_gpu && stages.empty()) {
+                        const int64_t next_p = p + a + 1;
+                        const int max_k = (int) std::min<int64_t>((int64_t) (S - 1), std::max<int64_t>(0, o.max_context - next_p - 1));
+                        if (max_k >= a770_sam_skip_min_k) {
+                            const int ks = sfx.propose(max_k, sbuf.data());
+                            const int ms = sfx.last_match();
+                            const int need_m = last_sam_good ? std::min(a770_sam_skip_min_m, a770_sam_skip_streak_m) : a770_sam_skip_min_m;
+                            if (ms >= need_m && ks >= a770_sam_skip_min_k) {
+                                if (!mtp.prefill(ver.final_R(0), outv.data(), a + 1, p, err, true)) return false;
+                                mtp_skipped_sfx = true;
+                                mtp_skipped_T = ks + 1;
+                                mtp_skipped_match = ms;
+                                return true;
+                            }
+                        }
+                    }
+                    if (!srv_mtp_tree) {
+                        return mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                    }
+                    int mtp_got = 0;
+                    const int mtp_T_in = srv_round_tree ? (a + 1) : T;
+                    const float eff_min_p = (req_spec_min_p > 0.0) ? (float) req_spec_min_p : a770_tree_mtp_min_p;
+                    const bool ok = mtp.draft_long(mtp_T_in, outv.data(), p, a, drafts.data(), err, dprob.data(), eff_min_p, &mtp_got);
+                    srv_have_tree = false;
+                    if (ok && mtp_got > 0) {
+                        const int ng = std::min(mtp_got, strata::core::MtpDrafter::kTop4MaxSteps);
+                        int32_t t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                        float   p4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                        for (int j = 0; j < ng; ++j) mtp.last_top4(j, t4 + j * 4, p4 + j * 4);
+                        const int nb2 = mtp.last_b2_steps();
+                        if (nb2 > 0) {
+                            int32_t b2_t4[(strata::core::MtpDrafter::kB2MaxSteps + 1) * 4] = {};
+                            float   b2_p4[(strata::core::MtpDrafter::kB2MaxSteps + 1) * 4] = {};
+                            for (int j = 1; j <= nb2; ++j) mtp.last_b2_top4(j, b2_t4 + j * 4, b2_p4 + j * 4);
+                            build_a770_mtp_tree(outv[(size_t) a], ng, t4, p4, nb2, b2_t4, b2_p4);
+                        } else {
+                            build_a770_mtp_tree(outv[(size_t) a], ng, t4, p4);
+                        }
+                    }
+                    return ok;
+                };
                 const bool drafted = !draft_on || eos || produced_n >= max_new ||
-                                     (use_df2 ? (defer_df2(a) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p));
+                                     (use_df2 ? (defer_df2(a) || draft_df2(a)) : draft_mtp_round());
                 draft_trace.finish();
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -14538,6 +15093,10 @@ int main(int argc, char **argv) try {
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                if (keep_on) std::fprintf(stderr, "strata decode mirror keep: %lld kept, %lld without a free buffer, %lld of them read back, %lld checked, %lld WRONG (since start)\n",
+                                          keep_n, keep_none, keep_repaired, keep_checked, keep_bad);
+                std::fprintf(stderr, "strata decode file reads: %.2f experts/window, %.3f ms/window\n",
+                             (double) (strata::core::g_file_reads_a770 - fr0) / w, (double) (strata::core::g_file_read_ns_a770 - fn0) / 1e6 / w);
                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile, not only the first card's
                     const std::string pr = stage_ver(st).profile_report();
                     if (pr.empty()) continue;
@@ -14842,6 +15401,9 @@ int main(int argc, char **argv) try {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+            if (tr_tree_rounds > 0)
+                std::fprintf(stderr, "strata serve: a770 tree: %lld tree windows, %lld non-linear branch hits (%lld tokens)\n",
+                             (long long) tr_tree_rounds, (long long) tr_tree_branch_hits, (long long) tr_tree_extra_toks);
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
@@ -15624,6 +16186,7 @@ int main(int argc, char **argv) try {
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
+        if (use_mtp) mtp.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the arrays above hold o.spec entries
         // SYCL port: every window graph and the drafter's graphs are captured here, once, instead of on first use in
         // the loop below (STRATA_WARM_GRAPHS=0: as before). A server pays this once per process, not per request.
         {
@@ -15655,7 +16218,6 @@ int main(int argc, char **argv) try {
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-        if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         std::vector<int32_t> sbuf((size_t) o.spec, 0);

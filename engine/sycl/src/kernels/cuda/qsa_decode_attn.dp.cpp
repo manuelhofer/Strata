@@ -1216,13 +1216,13 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        if (merge_active_on(st->get_device()) && n_q <= 8) {
+        if (merge_active_on(st->get_device()) && n_q <= 16) {
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class attn_merge_active>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n_q, (unsigned)s.n_head) *
                         sycl::range(1, 1, HD),
                     sycl::range(1, 1, HD)),
-                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                [=](sycl::nd_item<3> item_ct1) {
                     attn_merge_active_kernel(part_acc, part_m, part_l, n_chunks,
                                              attn, stride, steps);
                 });
@@ -1232,7 +1232,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                     sycl::range(1, (unsigned)n_q, (unsigned)s.n_head) *
                         sycl::range(1, 1, HD),
                     sycl::range(1, 1, HD)),
-                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                [=](sycl::nd_item<3> item_ct1) {
                     attn_merge_kernel(part_acc, part_m, part_l, n_chunks, attn,
                                       stride);
                 });

@@ -721,4 +721,100 @@ void qsa_tail_copy_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots,
                 else snap[idx] = d.idx_tail[idx];
             });
 }
+
+void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
+                                        float epsilon, const float* q_idx, const int32_t* step_in,
+                                        const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
+                                        int64_t max_blocks, const QsaShapes& s, const RopeScaling& scaling,
+                                        float* scores, void* stream) {
+    if (T <= 0 || T > 32 || max_blocks <= 0) return;
+    if (s.idx_dim != D || s.idx_block != R || s.idx_n_head != 4 || s.n_rot != ROT)
+        throw std::invalid_argument("native_qsa_tree_intra_block_scores: unsupported QSA shape");
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const unsigned max_intra_b = (unsigned) ((3 + T + 3) / 4);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    auto launch = [&](auto use_tab_tag) {
+        constexpr bool USE_TAB = decltype(use_tab_tag)::value;
+        auto mtab = mrope_table();
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class qsa_tree_intra_blk_k, dpct_kernel_scalar<USE_TAB>>>(
+                sycl::nd_range<3>(sycl::range<3>(1, (size_t) max_intra_b, (size_t) T * 128),
+                                  sycl::range<3>(1, 1, 128)),
+                exp_props, [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
+                    const int t = (int) item.get_group(2);
+                    const int b_off = (int) item.get_group(1);
+                    const int d = (int) item.get_local_id(2);
+                    const int pos0 = step_in[kStepPos];
+                    const int b0 = pos0 / R;
+                    const int n_bid = step_sel[(size_t) t * kStepCount + kStepNBid];
+                    const int b = b0 + b_off;
+                    if (b >= n_bid || b >= max_blocks) return;
+
+                    auto& values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(item.get_group());
+                    auto& partials = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(item.get_group());
+                    auto& s_anc = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[32]>(item.get_group());
+
+                    const uint32_t inc = d_anc_mask[t] | (1u << t);
+                    if (d < 32) {
+                        if ((inc >> d) & 1u) {
+                            const int ord = sycl::popcount(inc & ((1u << d) - 1u));
+                            s_anc[ord] = d;
+                        }
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        const int p = b * R + j;
+                        float v;
+                        if (p < pos0) {
+                            v = idx_tail[(p & (R - 1)) * D + d];
+                        } else {
+                            const int anc_node = s_anc[p - pos0];
+                            v = sycl::vec<sycl::half, 1>(
+                                    sycl::vec<float, 1>(idx_raw[(size_t) anc_node * D + d])
+                                        .convert<sycl::half, sycl::rounding_mode::rte>()[0])
+                                    .convert<float, sycl::rounding_mode::automatic>()[0];
+                        }
+                        sum = (j == 0) ? v : (sum + v);
+                    }
+                    const float mean = sycl::fma(0.25f, sum, 0.0f);
+                    float square_sum = warp_sum(mean * mean);
+                    const int wlane = d & 31;
+                    if (wlane == 0) partials[d >> 5] = square_sum;
+                    item.barrier(sycl::access::fence_space::local_space);
+                    square_sum = warp_sum(wlane < 4 ? partials[wlane] : 0.0f);
+                    const float scale = sycl::rsqrt(square_sum / D + epsilon);
+                    values[d] = scale * mean * gamma[d];
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    const int rope_pos = R * b;
+                    const float ky = pooled_value<USE_TAB>(values, d, rope_pos, theta_scale, k.freq_scale,
+                                                           k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+                                                           mtab, false, rt);
+                    item.barrier(sycl::access::fence_space::local_space);
+                    values[d] = ky;
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    const int h = d >> 5;
+                    const int lane = d & 31;
+                    const sycl::float4 k4 = reinterpret_cast<const sycl::float4*>(values)[lane];
+                    const sycl::float4 q4 = reinterpret_cast<const sycl::float4*>(q_idx + ((size_t) t * 4 + h) * D)[lane];
+                    float dot = k4.x() * q4.x() + k4.y() * q4.y() + k4.z() * q4.z() + k4.w() * q4.w();
+                    dot = warp_sum(dot);
+                    if (lane == 0) partials[h] = dot > 0.0f ? dot : 0.0f;
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    if (d == 0) {
+                        scores[(size_t) t * max_blocks + b] =
+                            ((partials[0] + partials[1]) + partials[2]) + partials[3];
+                    }
+                });
+    };
+    if (rt.cos != nullptr) launch(std::true_type{});
+    else launch(std::false_type{});
+}
 } // namespace strata::kernels

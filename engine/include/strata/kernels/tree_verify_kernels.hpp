@@ -103,5 +103,18 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
 static constexpr size_t kMtpTop4ScratchBytes = 64 * 48;
 void mtp_top4_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                    int32_t* out_tok4, float* out_prob4, void* stream, void* scratch = nullptr);
+/// Same as mtp_top4_prob, additionally writing top-1 mapped token ID and probability to out_top1_id/out_top1_prob
+/// so MTP tree mode skips redundant argmax_rows + row_top_prob_split + map_ids passes.
+void mtp_top4_prob_sel(const float* logits, int n_vocab, const int32_t* dvocab,
+                       int32_t* out_tok4, float* out_prob4, int32_t* out_top1_id, float* out_top1_prob,
+                       void* stream, void* scratch);
+
+/// Batched B=2 multi-branch MTP helpers: build window IDs (Branch 0 sequential, Branch 1 using scratch cells),
+/// seed Branch 1 from step-0 residual + top2 token, and advance both branches' state/tokens.
+void mtp_b2_window_ids(int32_t* steps, int window, int branch_step, int32_t* ids, int64_t ids_stride, void* stream);
+void mtp_seed_b2(float* Rin, int64_t R_stride, int32_t* tok, const int32_t* m_top4_tok, void* stream);
+void mtp_select_b2(const float* R_src, int64_t R_stride, const int32_t* out_ids, const float* probs,
+                   float* R_dst, int32_t* tok_dst, int32_t* m_out0, float* m_prob0,
+                   int32_t* m_out1, float* m_prob1, int j, void* stream);
 
 }  // namespace strata::kernels

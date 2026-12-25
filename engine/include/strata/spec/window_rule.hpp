@@ -82,6 +82,8 @@ inline float parse_mtp_tau(const char* e) {
 /// Stops further draft steps once prod_{i<=j} p_i < x, keeping all already-computed drafts
 /// (minimum 1 draft verified when cap >= 2 and dprob[0] > 0).
 inline float mtp_conf_tau_env() {
+    static const float a770 = parse_mtp_tau(std::getenv("STRATA_A770_DRAFT_TAU"));   // the SYCL program does not bind the policy
+    if (a770 > 0.0f) return a770;
     return execution::PolicyBinding::get().spec.confidence;
 }
 
@@ -114,10 +116,11 @@ inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
         T = std::clamp(in.chain_rows, 1, in.cap);
     } else if (in.draft_on && !in.df2_active && !in.first_window && cum_tau > 0.0f && in.dprob != nullptr) {
         T = 1;
-        if (in.cap >= 2 && in.dprob[0] > 0.0f) {
+        static const float a770_keep = parse_mtp_tau(std::getenv("STRATA_A770_DRAFT_KEEP"));   // 0: every computed draft is verified
+        if (in.cap >= 2 && in.dprob[0] > 0.0f && in.dprob[0] >= a770_keep) {
             T = 2;
             float cum = in.dprob[0];
-            while (T < in.cap && cum >= cum_tau && in.dprob[T - 1] > 0.0f) {
+            while (T < in.cap && cum >= cum_tau && in.dprob[T - 1] > 0.0f && cum * in.dprob[T - 1] >= a770_keep) {
                 cum *= in.dprob[T - 1];
                 ++T;
             }

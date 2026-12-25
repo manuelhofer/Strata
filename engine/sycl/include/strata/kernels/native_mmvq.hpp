@@ -136,8 +136,11 @@ void native_q6_k_unpack(const void* weights);
 /// native_q6_k_planar_gather takes rows of a planar matrix as a new planar one (nullptr: `planar` is not one).
 bool native_q6_k_planar_enabled();
 bool native_q6_k_is_planar(const void* weights);
+/// STRATA_TOKEN_BAN: true once a ban list is applied to the planar output head.
+bool native_token_ban_active();
 void* native_q6_k_planar_adopt(void* weights, int n_in, int n_out, const char* what);
 void* native_q6_k_planar_gather(const void* planar, int n_in, const int32_t* rows_dev, int64_t n_sel, const char* what);
+bool native_q6_k_planar_unpack_rows(const void* planar, int n_in, const int32_t* rows_dev, int64_t n_sel, uint8_t* out_host);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);

@@ -25,6 +25,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/sycl_batch_indirect.hpp"
@@ -621,6 +622,133 @@ void native_ple_postops_batch_indirect(float* key, float* hidden, const float* v
                         const int p = nt - HISTORY + r;
                         hist[size_t(c) * HISTORY + r] =
                             (p >= 0) ? query_norm[size_t(first + p) * D + c] : h_old[nt + r];
+                    }
+                }
+            });
+    launch_check();
+}
+
+void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
+                                  const float* history, const PleWeights& w,
+                                  float* query_norm, float* gated, float* gate,
+                                  int T, const int32_t* d_parent, float* snap, void* stream) {
+    constexpr int kPleTreeMaxT = 32;
+    if (!stream || T <= 0 || T > kPleTreeMaxT || !key || !hidden || !value || !history ||
+        !query_norm || !gated || !gate || !d_parent || !snap) {
+        throw std::invalid_argument("native PLE postops tree (snapshots): invalid arguments");
+    }
+    auto st = strata::q_of(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_tree_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(key, w.norm_key, key);
+            });
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_tree_q>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(hidden, w.norm_query, query_norm);
+            });
+    {
+        const float scale = 1.0f / std::sqrt(float(N));
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class gate_tree_k>>(
+                sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 512), sycl::range(1, 1, 512)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                    gate_kernel(key, query_norm, gate, scale);
+                });
+    }
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class bcast_tree_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                broadcast_batch_kernel(value, gate, gated, T);
+            });
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class rms_rep_tree_c>>(
+            sycl::nd_range<3>(sycl::range(1, 1, rows) * sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                rms_rep_kernel(gated, w.norm_conv, query_norm);
+            });
+    const uint16_t* conv_w = w.conv1d_f16;
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class conv_residual_tree_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                auto& s_anc = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT][kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_depth = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_par = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_rev = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                if (item_ct1.get_local_id(2) == 0) {
+                    for (int u = 0; u < T; ++u) s_par[u] = d_parent[u];
+                    for (int u = 0; u < T; ++u) {
+                        int len = 0, cur = u;
+                        while (cur >= 0 && len < kPleTreeMaxT) { s_rev[len++] = cur; cur = s_par[cur]; }
+                        s_depth[u] = len - 1;
+                        for (int k = 0; k < len; ++k) s_anc[u][k] = s_rev[len - 1 - k];
+                    }
+                }
+                item_ct1.barrier(sycl::access::fence_space::local_space);
+                const size_t i = size_t(item_ct1.get_group(2)) * 256 + item_ct1.get_local_id(2);
+                if (i >= size_t(T) * D) return;
+                const int u = int(i / D), c = int(i % D);
+                const int depth = s_depth[u];
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int p = depth - HISTORY + 3 * k;
+                    const float x = (p >= 0) ? query_norm[size_t(s_anc[u][p]) * D + c]
+                                             : history[size_t(c) * HISTORY + (HISTORY + p)];
+                    const float wk = sycl::vec<sycl::half, 1>(
+                                         sycl::bit_cast<sycl::half, unsigned short>(conv_w[c * 4 + k]))
+                                         .convert<float, sycl::rounding_mode::automatic>()[0];
+                    const float term = x * wk;
+                    sum = (k == 0) ? term : (sum + term);
+                }
+                const float activation = sum / (1.0f + sycl::native::exp(-sum));
+                hidden[i] = hidden[i] + gated[i] + activation;
+            });
+    const unsigned hist_blocks = unsigned((D + 255) / 256);
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class history_tree_snap_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, hist_blocks) * sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                auto& s_anc = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT][kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_depth = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_par = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                auto& s_rev = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kPleTreeMaxT]>(
+                    item_ct1.get_group());
+                if (item_ct1.get_local_id(2) == 0) {
+                    for (int u = 0; u < T; ++u) s_par[u] = d_parent[u];
+                    for (int u = 0; u < T; ++u) {
+                        int len = 0, cur = u;
+                        while (cur >= 0 && len < kPleTreeMaxT) { s_rev[len++] = cur; cur = s_par[cur]; }
+                        s_depth[u] = len - 1;
+                        for (int k = 0; k < len; ++k) s_anc[u][k] = s_rev[len - 1 - k];
+                    }
+                }
+                item_ct1.barrier(sycl::access::fence_space::local_space);
+                const int c = int(item_ct1.get_group(2)) * 256 + int(item_ct1.get_local_id(2));
+                if (c >= D) return;
+                const float* h_c = history + size_t(c) * HISTORY;
+                for (int u = 0; u < T; ++u) {
+                    const int depth = s_depth[u];
+                    float* out = snap + size_t(u) * HISTORY * D + size_t(c) * HISTORY;
+#pragma unroll
+                    for (int r = 0; r < HISTORY; ++r) {
+                        const int p = r + depth + 1 - HISTORY;
+                        out[r] = (p >= 0) ? query_norm[size_t(s_anc[u][p]) * D + c] : h_c[r + depth + 1];
                     }
                 }
             });

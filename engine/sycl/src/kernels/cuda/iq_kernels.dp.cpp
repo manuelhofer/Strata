@@ -66,6 +66,23 @@ bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void*
                             const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
                             int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
                             int64_t up_off, int64_t down_off, float* out0, float* out1);
+// A770 (opt-in STRATA_A770_GU_ESIMD=1): the hand-written Q4_K / Q5_K gate/up rows (a770_gu_esimd.dp.cpp)
+void a770_gu_esimd(int tg, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                   const int32_t* n_groups, const int32_t* ent_tok, const void* x_q8_1, int64_t n_ff, int64_t up_off,
+                   int32_t* tab, int cap_entries, float* gate, float* up);
+// A770 (opt-in STRATA_A770_DOWN_ESIMD=1): the hand-written Q5_K / Q6_K down rows (a770_down_esimd.dp.cpp)
+void a770_down_esimd(int td, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                     const int32_t* n_groups, const int32_t* ent_dst, const void* hq, int64_t n_embd, int64_t down_off,
+                     int32_t* tab, int cap_entries, float* out);
+void a770_down_esimd_rows_only(int td, unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, int64_t n_embd, int64_t down_off,
+                               int32_t* tab, float* out);
+void a770_iq4nl_gu_esimd(unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                         const int32_t* n_groups, const int32_t* ent_tok, const void* x_q8_1,
+                         int64_t n_ff, int64_t up_off, float* gate, float* up);
+void a770_iq4nl_down_esimd(unsigned groups, void* stream, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                           const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+                           int64_t n_embd, int64_t down_off, float* out);
 namespace {
 
 // Four adjacent two-bit codes become four signed bytes {-1,0,1,2}.
@@ -3623,9 +3640,19 @@ __dpct_inline__ void q8_1_store(const float xi, block_q8_1 *__restrict__ y,
     }
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
-    const long long ib = i / 32, iqs = i % 32;
-    y[ib].qs[iqs] = q;
-    if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
+    const long long ib = i / 32;
+    const int lane = (int)(i & 31);
+    auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    const uint32_t qb = (uint32_t)(uint8_t)q;
+    const int b4 = lane << 2;
+    const uint32_t q0 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 : 0);
+    const uint32_t q1 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 1 : 0);
+    const uint32_t q2 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 2 : 0);
+    const uint32_t q3 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 3 : 0);
+    if (lane < 8) {
+        reinterpret_cast<uint32_t*>(y[ib].qs)[lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+    if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
 __dpct_inline__ void quantize_q8_1_kernel(const float *__restrict__ x,
@@ -3682,6 +3709,58 @@ __dpct_inline__ void swiglu_q8_1_entries_kernel(
                             i % n_ff
                       : i;
         q8_1_store(h, hq, out);
+    }
+}
+
+// Fused SwiGLU + Q8_1 quantize + A770 down_esimd activation table pack (100% bit-exact to swiglu_q8_1_entries_kernel + a770_down_esimd_pack).
+__dpct_inline__ void swiglu_a770_down_tab_kernel(
+    const float *__restrict__ gate, const float *__restrict__ up,
+    const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
+    int32_t *__restrict__ tab) {
+#pragma clang fp contract(off)
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto sg = item_ct1.get_sub_group();
+    const long long lo = (long long)grp_start[0] * 512ll,
+                    hi = (long long)grp_start[*n_groups] * 512ll;
+    for (long long i =
+             lo +
+             (long long)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+             item_ct1.get_local_id(2);
+         i < hi; i += (long long)item_ct1.get_group_range(2) *
+                      item_ct1.get_local_range(2)) {
+        const float g = gate[i];
+        const float xi = (g / (1.0f + sycl::native::exp(-g))) * up[i];
+        float amax = sycl::fabs(xi);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, o));
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        const long long e = i >> 9;
+        const int l = (int)((i >> 5) & 15);
+        const int lane = (int)(i & 31);
+        int32_t* base = tab + (size_t)e * 192;
+        const uint32_t qb = (uint32_t)(uint8_t)q;
+        const int b4 = lane << 2;
+        const uint32_t q0 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 : 0);
+        const uint32_t q1 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 1 : 0);
+        const uint32_t q2 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 2 : 0);
+        const uint32_t q3 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 3 : 0);
+        if (lane < 8) {
+            reinterpret_cast<uint32_t*>(base)[8 * l + lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        int hsum = (int)q;
+        hsum += sycl::permute_group_by_xor(sg, hsum, 8);
+        hsum += sycl::permute_group_by_xor(sg, hsum, 4);
+        hsum += sycl::permute_group_by_xor(sg, hsum, 2);
+        hsum += sycl::permute_group_by_xor(sg, hsum, 1);
+        if (lane == 0) {
+            reinterpret_cast<float*>(base)[128 + l] = (float)sycl::vec<float, 1>(d).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
+            base[144 + 2 * l] = hsum;
+        } else if (lane == 16) {
+            base[144 + 2 * l + 1] = hsum;
+        }
     }
 }
 
@@ -6643,6 +6722,53 @@ inline bool enabled() {
     static const bool v = [] { const char* e = std::getenv("STRATA_A770_Q4K"); return e && e[0] == '1'; }();
     return v;
 }
+inline bool gu_grf256() {   // opt-in: gate/up kernel with 256 registers
+    static const bool v = [] { const char* e = std::getenv("STRATA_A770_GU_GRF"); return e && std::atoi(e) == 256; }();
+    return v;
+}
+inline bool gu_esimd() {   // opt-in: the hand-written gate/up rows for decode windows (same bits, contiguous weight loads)
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_A770_GU_ESIMD");
+        const bool on = e && e[0] == '1';
+        if (on) std::fprintf(stderr, "strata: A770 hand-written gate/up rows on (STRATA_A770_GU_ESIMD)\n");
+        return on;
+    }();
+    return v;
+}
+constexpr int kGuEsimdEntries = 128;   // decode windows up to T=16 (16 * 8 = 128 entries)
+inline int32_t* gu_esimd_tab(dpct::queue_ptr s) {   // the activation table of a queue: 128 entries * 640 dwords = 320 KiB
+    static std::mutex mu;
+    static std::map<const void*, int32_t*> tabs;
+    std::lock_guard<std::mutex> lk(mu);
+    int32_t*& t = tabs[(const void*) s];
+    if (!t) t = sycl::malloc_device<int32_t>((size_t) kGuEsimdEntries * 640, *s);
+    return t;
+}
+inline bool down_esimd() {   // opt-in: the hand-written down rows for decode windows (same bits, contiguous weight loads)
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_A770_DOWN_ESIMD");
+        const bool on = e && e[0] == '1';
+        if (on) std::fprintf(stderr, "strata: A770 hand-written down rows on (STRATA_A770_DOWN_ESIMD)\n");
+        return on;
+    }();
+    return v;
+}
+inline int32_t* down_esimd_tab(dpct::queue_ptr s) {   // the activation table of a queue: 128 entries * 192 dwords = 96 KiB; null = no VRAM left: the old kernel
+    static std::mutex mu;
+    static std::map<const void*, int32_t*> tabs;
+    std::lock_guard<std::mutex> lk(mu);
+    int32_t*& t = tabs[(const void*) s];
+    if (!t) t = sycl::malloc_device<int32_t>((size_t) kGuEsimdEntries * 192, *s);
+    return t;
+}
+// the entry bound of the down/gu calls in flight (native_expert_grouped sets it; 0 = unknown: the old kernel)
+inline thread_local int g_gu_cap = 0;
+inline thread_local int g_down_cap = 0;
+inline thread_local bool g_down_packed = false;
+inline bool swiglu_down_pack() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_A770_SWIGLU_DOWN_PACK"); return e && e[0] == '1'; }();
+    return v;
+}
 __dpct_inline__ void scale_min(const uint8_t* q, int j, int& sc, int& m) {   // ggml get_scale_min_k4
     if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
     else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
@@ -6650,7 +6776,7 @@ __dpct_inline__ void scale_min(const uint8_t* q, int j, int& sc, int& m) {   // 
 constexpr int SG = 16, ROWS = 16;   // 16 rows (sub-groups) per 256-item work-group
 // TG 12 = Q4_K (144-byte blocks: d, dmin, scales[12], qs[128]); TG 13 = Q5_K (176 bytes: d, dmin, scales[12], qh[32],
 // qs[128]; bit j of qh[t] is the 5th bit of value t of sub-block j)
-template <int TG>
+template <int TG, bool G256 = false>   // G256: same kernel with 256 registers (STRATA_A770_GU_GRF=256), the 128-register build spills
 void gu(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
         const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate,
         float* up) {
@@ -6660,8 +6786,8 @@ void gu(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, c
     const size_t up_off = L.up_off, gu_row = L.gu_row;
     const int xb = (int) (L.n_embd / 32);
     const unsigned gx = (unsigned) ((2 * ff + ROWS - 1) / ROWS);
-    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+    const sycl::nd_range<3> nr(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256));
+    const auto kern =
         [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
             const int ng = *n_groups;
             if ((int) it.get_group(1) >= ng) return;
@@ -6716,7 +6842,11 @@ void gu(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, c
                     if (lane == 0) (is_up ? up : gate)[(size_t) e * ff + r] = v;
                 }
             }
-        });
+        };
+    if constexpr (G256)
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
+            nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, kern);
+    else strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(nr, kern);
 }
 // A770: IQ4_XS gate/up (n_embd = 2048: eight 136-byte blocks per row), one SIMD16 sub-group per row.
 // Lane l takes half h = l & 1 (4 sub-blocks of 32 = 128 values, 64 qs bytes) of block b = l >> 1.
@@ -7073,9 +7203,21 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
                     const NativeExpertLayout &L, float *gate, float *up, bool bounded = false) {
     if (launch_gu_fast<TG, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;   // STRATA_IQ_DECODE_FAST=1
+    if constexpr (TG == 20) {
+        static const bool iq4nl_esimd = [] { const char* e = std::getenv("STRATA_A770_IQ4NL_ESIMD"); return e && e[0] == '1'; }();
+        if (iq4nl_esimd && L.n_embd == 2048 && L.n_ff == 512 && L.gu_row == 1152 &&
+            (L.up_off % 4 == 0) && L.tail_off == 0 && !L.gu_nib && L.had_block == 0) {
+            a770_iq4nl_gu_esimd(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L.n_ff, (int64_t) L.up_off, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 12 || TG == 13 || TG == 23) {   // A770: Q4_K / Q5_K / IQ4_XS gate/up, one SIMD16 sub-group per row (STRATA_A770_Q4K=1)
         if (a770q4k::enabled() && L.n_embd == 2048 && L.tail_off == 0 && !L.gu_nib && L.had_block == 0) {
             if constexpr (TG == 23) a770q4k::gu_iq4xs(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else if (int32_t* tab = (bounded && L.gu_row == (TG == 12 ? 1152 : 1408) && a770q4k::gu_esimd()) ? a770q4k::gu_esimd_tab(s) : nullptr)
+                a770_gu_esimd(TG, groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L.n_ff, (int64_t) L.up_off, tab,
+                              a770q4k::g_gu_cap > 0 ? a770q4k::g_gu_cap : a770q4k::kGuEsimdEntries, gate, up);
+            else if (a770q4k::gu_grf256()) a770q4k::gu<TG, true>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else a770q4k::gu<TG>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
@@ -7262,8 +7404,30 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
+    if constexpr (TD == 20) {
+        static const bool iq4nl_esimd = [] { const char* e = std::getenv("STRATA_A770_IQ4NL_ESIMD"); return e && e[0] == '1'; }();
+        if (iq4nl_esimd && L.n_embd == 2048 && L.n_ff == 512 && L.d_row == 288 &&
+            (L.down_off % 4 == 0) && L.tail_off == 0 && L.had_block == 0) {
+            a770_iq4nl_down_esimd(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.n_embd, (int64_t) L.down_off, out);
+            return;
+        }
+    }
     if constexpr (TD == 12 || TD == 13 || TD == 14) {   // A770: Q4_K / Q5_K / Q6_K down, one SIMD16 sub-group per row (STRATA_A770_Q4K=1)
         if (a770q4k::enabled() && L.n_ff == 512 && L.tail_off == 0 && L.had_block == 0) {
+            if constexpr (TD == 13 || TD == 14) {
+                if (a770q4k::g_down_cap > 0 && a770q4k::g_down_cap <= a770q4k::kGuEsimdEntries &&
+                    (int64_t) L.d_row == (TD == 14 ? 420 : 352) && (int64_t) L.down_off % 4 == 0 && a770q4k::down_esimd() &&
+                    a770q4k::down_esimd_tab(s) != nullptr) {
+                    if (a770q4k::g_down_packed) {
+                        a770_down_esimd_rows_only(TD, groups, s, grp_ptr, grp_start, n_groups, ent_dst, L.n_embd, (int64_t) L.down_off,
+                                                  a770q4k::down_esimd_tab(s), out);
+                    } else {
+                        a770_down_esimd(TD, groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.n_embd, (int64_t) L.down_off,
+                                        a770q4k::down_esimd_tab(s), a770q4k::g_down_cap, out);
+                    }
+                    return;
+                }
+            }
             if constexpr (TD == 12) a770q4k::down<12>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else if constexpr (TD == 13) a770q4k::down<13>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else a770q4k::down6(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -9541,6 +9705,7 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
         }
         check("native_expert_grouped/gu fused");
     }
+    bool down_tab_packed = false;
     if (g_exp_phase != 2 && !fused_gu_sycl && !kqp_fused_gu) {
 #if defined(STRATA_HIP_GFX906)
     const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
@@ -9607,11 +9772,15 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
             default: break;
         }
     } else
+    {   // the braces keep the else above for the whole block: a specialised launch must not be followed by the generic one
+    a770q4k::g_gu_cap = cap_entries <= a770q4k::kGuEsimdEntries ? (int) cap_entries : 0;
     switch (L.gu_type) {
-#define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= 80); break;
+#define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= a770q4k::kGuEsimdEntries); break;
         STRATA_GU_FMTS(STRATA_GU)
 #undef STRATA_GU
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
+    }
+    a770q4k::g_gu_cap = 0;
     }
 #if defined(STRATA_HIP_GFX906)
     }
@@ -9666,6 +9835,25 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
                   swiglu_q8_1_entries_kernel<true>(gate, up, grp_start,
                                                    n_groups, 512, hq, ent_dst);
                 });
+      } else if (!shared && g_exp_phase != 1 && a770q4k::enabled() && a770q4k::down_esimd() && a770q4k::swiglu_down_pack() &&
+                 !g_old_kernels && !g_split_multi &&   // the other down kernels read hq, which this pass does not write
+                 strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Alchemist && a770q4k::down_esimd_tab(s) != nullptr &&
+                 L.n_ff == 512 && L.tail_off == 0 && (L.d_type == 13 || L.d_type == 14) &&
+                 cap_entries <= a770q4k::kGuEsimdEntries &&
+                 (int64_t) L.d_row == (L.d_type == 14 ? 420 : 352) && (int64_t) L.down_off % 4 == 0) {
+        int32_t* dtab = a770q4k::down_esimd_tab(s);
+        strata::kprof::kp(s, __FILE__, __func__, __LINE__)
+            ->template parallel_for<
+                dpct_kernel_name<class swiglu_a770_down_tab_kernel_sycl>>(
+                sycl::nd_range<3>(
+                    sycl::range(1, 1, (unsigned)((nh + 255) / 256)) *
+                        sycl::range(1, 1, 256),
+                    sycl::range(1, 1, 256)),
+                [=](sycl::nd_item<3>)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                      swiglu_a770_down_tab_kernel(gate, up, grp_start, n_groups, dtab);
+                    });
+        down_tab_packed = true;
       } else
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -9745,12 +9933,16 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
         check("native_expert_grouped/down kqp_b70_sg16");
         return;
     }
+    a770q4k::g_down_cap = cap_entries <= a770q4k::kGuEsimdEntries ? (int) cap_entries : 0;
+    a770q4k::g_down_packed = down_tab_packed;
     switch (L.d_type) {
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)
 #undef STRATA_DOWN
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
+    a770q4k::g_down_cap = 0;
+    a770q4k::g_down_packed = false;
     check("native_expert_grouped/down");
 }
 

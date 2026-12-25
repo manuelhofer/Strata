@@ -343,8 +343,19 @@ __dpct_inline__ void gdn_q8_1_store(GdnQ81 *__restrict__ xq, size_t idx,
             sum, o);
     const float d = q8_1_finite(amax / 127.0f);   // #606 / #7297, as native_quantize_q8_1_kernel: finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
-    xq[idx / 32].qs[idx % 32] = q;
-    if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
+    const size_t ib = idx / 32;
+    const int lane = (int)(idx & 31);
+    auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    const uint32_t qb = (uint32_t)(uint8_t)q;
+    const int b4 = lane << 2;
+    const uint32_t q0 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 : 0);
+    const uint32_t q1 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 1 : 0);
+    const uint32_t q2 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 2 : 0);
+    const uint32_t q3 = sycl::select_from_group(sg, qb, (lane < 8) ? b4 + 3 : 0);
+    if (lane < 8) {
+        reinterpret_cast<uint32_t*>(xq[ib].qs)[lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+    if (lane == 0) xq[ib].ds = q8_1_ds(d, sum);
 }
 
 template <bool ALL_OUT, bool Q, bool QK_REG = false>
@@ -424,7 +435,7 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
         sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
         better performance if there is no access to global memory.
         */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         float k_own = 0.0f, q_own = 0.0f;
         auto sg = item_ct1.get_sub_group();
         if constexpr (QK_REG) {
@@ -444,16 +455,7 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
         for (int r = 0; r < RPG; ++r)
             kv = sycl::fma(s[r], QK_REG ? sycl::select_from_group(sg, k_own, r) : sk[cur][rg * RPG + r], kv);
         red_kv[rg][col] = kv;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         if (!need_out) {
@@ -471,16 +473,7 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
             o = sycl::fma(s[r], QK_REG ? sycl::select_from_group(sg, q_own, r) : sq[cur][rg * RPG + r], o);
         }
         red_o[rg][col] = o;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
             oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] +
@@ -490,27 +483,13 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
         }
         // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
-        /*
-DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
-*/
 #pragma unroll
         for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part +=
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sq_part, o2);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        item_ct1.barrier(sycl::access::fence_space::local_space);
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = sycl::rsqrt(ss / (float)S + eps);
@@ -2212,10 +2191,15 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                                    qkv + layer * qkv_stride, conv_channels, n_keep);
         });
     constexpr size_t vector_alignment = alignof(sycl::float8);
+    static const bool a770_batch_commit = [] {
+        const char* v = std::getenv("STRATA_A770_BATCH_COMMIT");
+        return v && v[0] == '1';
+    }();
     if (conv_channels == 8192 && h_k == 16 && h_v == 32 &&
         reinterpret_cast<uintptr_t>(h) % vector_alignment == 0 &&
         h_stride % (vector_alignment / sizeof(float)) == 0 &&
-        qwen4_bmg::dense_gdn() && qwen4_bmg::verify(queue->get_device())) {
+        ((qwen4_bmg::dense_gdn() && qwen4_bmg::verify(queue->get_device())) ||
+         (a770_batch_commit && strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Alchemist))) {
         gdn_qwen4_commit(*queue, state, state_stride, h, h_stride, gate, beta, gb_stride, n_layers, n_keep);
         check("gdn_commit_layers");
         return true;
@@ -2433,7 +2417,12 @@ bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_ch
         const char* v = std::getenv("STRATA_SYCL_QWEN4_DENSE_GDN");
         return !v || v[0] != '0';
     }();
-    if (!env_ok || !qwen4_bmg::verify(q.get_device())) return false;
+    // Arc A-series (opt-in STRATA_A770_GDN16=1): the same SIMD16 kernel, nothing in it needs Xe2
+    static const bool a770 = [&] {
+        const char* v = std::getenv("STRATA_A770_GDN16");
+        return v && v[0] == '1' && strata::intel_gpu_gen(q.get_device()) == strata::IntelGpuGen::Alchemist;
+    }();
+    if (!env_ok || !(a770 || qwen4_bmg::verify(q.get_device()))) return false;
     if (xq_out) {
         static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
         if (split) return false;

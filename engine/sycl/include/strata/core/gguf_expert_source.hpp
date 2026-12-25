@@ -60,6 +60,15 @@ public:
     bool exchange_cached_expert(int64_t layer, int32_t incoming, int32_t outgoing,
                                 void* device_slot, void* stream, std::string& err);
     uint64_t mirrored_bytes() const { return mirror_bytes_; }
+    // A770 (STRATA_A770_MIRROR_KEEP=1): keep the evicted experts in the mirror, as resident_stage_swaps does for
+    // FileExpertSource. `keep_spare` hands out a free mirror buffer of the layer's size (null: none yet), the caller copies the
+    // evicted slot into it before overwriting the slot, and `keep_commit` - between windows, once the swap has landed - gives
+    // the buffer to `out` and frees the one `in` no longer needs. No extra memory: the buffers only change owners.
+    bool keep_possible() const;   ///< a mirror exists and a slot holds the same bytes as a mirror buffer
+    uint8_t* keep_spare(int64_t layer);
+    void keep_commit(int64_t layer, int32_t in, int32_t out, uint8_t* out_buf);   // in = -1: only `out` gets a buffer
+    /// Reads `expert` from the GGUF and compares it with its mirror buffer (the check mode).
+    bool keep_verify(int64_t layer, int32_t expert) const;
 
 private:
     int fd_of(int64_t layer, int role, std::string& err);
@@ -80,6 +89,7 @@ private:
                                                    ///< (Arc A-series) refuses a single host allocation past ~3 GiB
     uint64_t mirror_bytes_ = 0;
     std::vector<uint8_t*> mirror_ptr_;             ///< per (layer, expert): its blob in the chunks, null = not mirrored
+    std::unordered_map<uint64_t, std::vector<uint8_t*>> keep_free_;   ///< free mirror buffers by blob size (MIRROR_KEEP)
     std::vector<const uint8_t*> layer_first_;      ///< per layer: its first mirrored blob, null = none
 };
 

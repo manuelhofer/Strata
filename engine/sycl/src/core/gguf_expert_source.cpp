@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,8 @@
 #endif
 
 namespace strata::core {
+// A770 count: experts read from the GGUF by the calling thread, and the time it took
+thread_local long long g_file_reads_a770 = 0, g_file_read_ns_a770 = 0;
 
 namespace {
 constexpr size_t kRing = 512;   // blobs alive at once: the prompt path holds a layer's worth of streamed experts
@@ -43,6 +46,7 @@ double mem_free_gib() {   // MemFree, not MemAvailable: the page cache is what t
 GgufExpertSource::~GgufExpertSource() { close(); }
 
 void GgufExpertSource::close() {
+    keep_free_.clear();   // points into the chunks freed below
     for (uint8_t* c : mirror_chunks_) if (c) sycl::free(c, dpct::get_in_order_queue());
     mirror_chunks_.clear();
     mirror_bytes_ = 0; mirror_ptr_.clear(); layer_first_.clear();
@@ -123,6 +127,7 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
         where_[key] = slot;
     }
     std::vector<uint8_t>& buf = ring_[slot];
+    const auto t0_a770 = std::chrono::steady_clock::now();
     for (int r = 0; r < 3; ++r) {
         const int fd = fds_[(size_t) layer_fd_[(size_t) (3 * layer + r)]];
         const uint64_t src = lay.gguf_off[(size_t) (3 * layer + r)] + per[r] * (uint64_t) expert;
@@ -134,6 +139,8 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     ++reads_;
+    ++g_file_reads_a770;
+    g_file_read_ns_a770 += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0_a770).count();
     return buf.data();
 }
 
@@ -259,6 +266,7 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
     mirror_chunks_ = std::move(chunks);
     cleanup.armed = false;                                  // the chunks now belong to the object
     mirror_bytes_ = total;
+    keep_free_.clear();
     mirror_ptr_.assign((size_t) (n_layers_ * n_expert_), nullptr);
     layer_first_.assign((size_t) n_layers_, nullptr);
     for (size_t j = 0; j < take.size(); ++j) {
@@ -302,6 +310,36 @@ bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, si
         }
     }
     return true;
+}
+
+bool GgufExpertSource::keep_possible() const { return !mirror_ptr_.empty() && !strata::kernels::b60_weights_packed(); }
+
+uint8_t* GgufExpertSource::keep_spare(int64_t layer) {
+    auto it = keep_free_.find(strata::kernels::cpu::expert_layout().bytes[(size_t) layer]);
+    if (it == keep_free_.end() || it->second.empty()) return nullptr;
+    uint8_t* p = it->second.back();
+    it->second.pop_back();
+    return p;
+}
+
+void GgufExpertSource::keep_commit(int64_t layer, int32_t in, int32_t out, uint8_t* out_buf) {
+    const size_t i = (size_t) (layer * n_expert_ + in), o = (size_t) (layer * n_expert_ + out);
+    auto& free_list = keep_free_[strata::kernels::cpu::expert_layout().bytes[(size_t) layer]];
+    if (out_buf != nullptr) {
+        if (mirror_ptr_[o] == nullptr) mirror_ptr_[o] = out_buf;
+        else free_list.push_back(out_buf);   // held already (should not happen): never lose or share a buffer
+    }
+    if (in >= 0 && mirror_ptr_[i] != nullptr) {
+        free_list.push_back(mirror_ptr_[i]);
+        mirror_ptr_[i] = nullptr;
+    }
+}
+
+bool GgufExpertSource::keep_verify(int64_t layer, int32_t expert) const {
+    const uint8_t* have = mirror_ptr_[(size_t) (layer * n_expert_ + expert)];
+    const size_t n = (size_t) strata::kernels::cpu::expert_layout().bytes[(size_t) layer];
+    std::vector<uint8_t> want(n);
+    return have != nullptr && read_into(layer, expert, want.data(), n) && std::memcmp(have, want.data(), n) == 0;
 }
 
 // Exchange existing host/device bytes without an additional expert blob.
