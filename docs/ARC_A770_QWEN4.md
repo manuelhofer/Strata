@@ -9,16 +9,16 @@ before you use it on another card.
 
 ## What it does here
 
-Same PC, same day, same questions. "Unchanged" is v0.2.44 built from the release sources. The branch was built and prepared
-exactly as described below and measured once, while another program was using part of the CPU.
+Same PC, same questions, measured within a few hours. "Unchanged" is v0.2.44 built from the release sources. The branch was built
+and prepared exactly as described below. Its values are the mean of two runs on an otherwise idle PC.
 
 | | v0.2.44 unchanged | this branch |
 | --- | ---: | ---: |
-| Writing German text | 38 tok/s | **102 tok/s** |
-| Reading a technical drawing, answer as JSON | 46 tok/s | **145 tok/s** |
+| Writing German text | 38 tok/s | **104 tok/s** |
+| Reading a technical drawing, answer as JSON | 46 tok/s | **144 tok/s** |
 | Prompt of 53,875 tokens | 50 s | 44 s |
 | Experts that fit into VRAM (of 10,240) | 4,182 | 4,601 |
-| Correct fields on five drawings | 34 of 39 | 35 of 39 |
+| Correct fields on five drawings | 34 of 39 | 34 and 35 of 39 |
 
 Agreement with llama.cpp on the same model file, 7,992 text positions (token ban list off, because llama.cpp has none):
 
