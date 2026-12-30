@@ -172,7 +172,7 @@ are not listed: only the sum was measured on v0.2.44.
 | `STRATA_A770_SWIGLU_DOWN_PACK=1` | Saves one pass between the two expert halves | `DOWN_ESIMD` |
 | `STRATA_A770_IQ4NL_ESIMD=1` | The same for the 4-bit draft layer | |
 | `STRATA_A770_GDN16=1`, `STRATA_A770_GDN_Q8=1`, `STRATA_A770_BATCH_COMMIT=1`, `STRATA_A770_QSA_Q8=1` | Battlemage's faster state and attention steps, enabled for Alchemist | `GDN_Q8` needs `GDN16` |
-| `STRATA_GR_FUSED=1`, `STRATA_VERIFY_QDEDUP=1`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_MTP_SHARED_BRANCH=0`, `STRATA_ATTN_MERGE_ACTIVE=1` | Strata's own switches (`MTP_SHARED_BRANCH` is on by default, the example turns it off); `GR_FUSED` and `ATTN_MERGE_ACTIVE` now also serve 9 to 16 tokens at once | |
+| `STRATA_GR_FUSED=1`, `STRATA_VERIFY_QDEDUP=1`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_MTP_SHARED_BRANCH=0`, `STRATA_ATTN_MERGE_ACTIVE=1` | Strata's own switches (`MTP_SHARED_BRANCH` is on by default, the example turns it off); `GR_FUSED` and `ATTN_MERGE_ACTIVE` now also serve 9 to 16 tokens at once | **`GR_FUSED` needs `IGC_TotalGRFNum=256`**, see below |
 | `STRATA_VERIFY_STEPPED=1`, `STRATA_A770_STEPPED_LEAN=1` | Submits the work layer by layer and leaves out waits that are then redundant | `--pcie-frac 0`, `STRATA_VERIFY_DEVICE_PLAN=0`, `STRATA_VERIFY_NO_HOST=0`; otherwise `LEAN` does nothing |
 | `STRATA_A770_Q6H=2` | Output layer kernel that fits into the registers | |
 | `STRATA_TOKEN_BAN=file`, `STRATA_A770_BAN_SKIP=2` | Token ban list; `BAN_SKIP=2` computes the allowed tokens only, and 9 to 16 text positions in one pass | planar Q6_K output layer (default) |
@@ -184,6 +184,12 @@ are not listed: only the sum was measured on v0.2.44.
 | `STRATA_A770_MIRROR_KEEP=1` | An expert that leaves VRAM stays in RAM instead of being read from disk again | |
 | `STRATA_VIT_SM=2`, `STRATA_VIT_SCORES=128` | Faster picture reader (`terminal/tools/vision/own/vit_sycl.cpp`) | |
 | `IGC_TotalGRFNum=256` | Compiler setting: 256 registers for every engine kernel. `a770/vision.sh` removes it for the picture reader, which is slower with it | |
+
+**Do not set `STRATA_GR_FUSED=1` without `IGC_TotalGRFNum=256`.** The example configuration sets both. On an unchanged Strata
+v0.2.46, `GR_FUSED` alone gave less accurate results on this card: 90.5 to 91.2 % the same most likely token as llama.cpp and KL
+0.053 to 0.063, instead of 93.1 % and 0.030 with both. If you leave the register setting out, set `STRATA_GR_FUSED=0`. From
+v0.2.45 on Strata turns `GR_FUSED` on by itself on Alchemist, so leaving it unset is not enough there. Details are in
+[#11647](https://github.com/Niko1221/Strata/issues/11647#issuecomment-8232935603).
 
 `STRATA_PROMPT_CACHE_ROOT_SKIP=N` is not in the example. It helps programs that send the same long system prompt again and again
 when the chat template puts a short turn before it.
